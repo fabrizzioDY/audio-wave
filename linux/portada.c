@@ -106,14 +106,25 @@ int cargar_portada(Portada *p, SDL_Renderer *render, const char *ruta) {
   p->contornos = calloc(MAX_CONTORNOS, sizeof(Segmento));
   p->lienzo = malloc(PIXELES * sizeof(Uint32));
   unsigned char *gris = malloc(PIXELES);
+  unsigned char *suave = malloc(PIXELES);
+  signed short *gx_buf = calloc(PIXELES, sizeof(signed short));
+  signed short *gy_buf = calloc(PIXELES, sizeof(signed short));
   unsigned short *magnitud = calloc(PIXELES, sizeof(unsigned short));
+  unsigned short *nms = calloc(PIXELES, sizeof(unsigned short));
   unsigned char *borde = calloc(PIXELES, 1);
+  int *cola = malloc(PIXELES * sizeof(int));
 
   if (!p->imagen || !p->reconstruccion || !p->contornos || !p->lienzo ||
-      !gris || !magnitud || !borde) {
+      !gris || !suave || !gx_buf || !gy_buf || !magnitud || !nms || !borde ||
+      !cola) {
     free(gris);
+    free(suave);
+    free(gx_buf);
+    free(gy_buf);
     free(magnitud);
+    free(nms);
     free(borde);
+    free(cola);
     SDL_FreeSurface(redimensionada);
     liberar_portada(p);
     return 0;
@@ -133,32 +144,125 @@ int cargar_portada(Portada *p, SDL_Renderer *render, const char *ruta) {
     }
   }
 
-  // Gradientes de Sobel y umbral adaptativo para destacar contornos.
-  unsigned long total = 0;
-  int count = 0;
+  // Suavizado Gaussiano 3x3 para reducir aliasing de reescalado antes de Sobel.
+  memcpy(suave, gris, PIXELES);
   for (int y = 1; y < LADO_PORTADA - 1; y++) {
     for (int x = 1; x < LADO_PORTADA - 1; x++) {
       int i = y * LADO_PORTADA + x;
-      int gx = -gris[i - LADO_PORTADA - 1] + gris[i - LADO_PORTADA + 1] -
-               2 * gris[i - 1] + 2 * gris[i + 1] - gris[i + LADO_PORTADA - 1] +
-               gris[i + LADO_PORTADA + 1];
-      int gy = -gris[i - LADO_PORTADA - 1] - 2 * gris[i - LADO_PORTADA] -
-               gris[i - LADO_PORTADA + 1] + gris[i + LADO_PORTADA - 1] +
-               2 * gris[i + LADO_PORTADA] + gris[i + LADO_PORTADA + 1];
-      int m = abs(gx) + abs(gy);
-      magnitud[i] = (unsigned short)m;
-      total += (unsigned)m;
-      count++;
+      int v = gris[i - LADO_PORTADA - 1] + 2 * gris[i - LADO_PORTADA] +
+              gris[i - LADO_PORTADA + 1] + 2 * gris[i - 1] + 4 * gris[i] +
+              2 * gris[i + 1] + gris[i + LADO_PORTADA - 1] +
+              2 * gris[i + LADO_PORTADA] + gris[i + LADO_PORTADA + 1];
+      suave[i] = (unsigned char)(v >> 4);
     }
   }
-  int umbral = count ? (int)(total * 2 / (unsigned long)count) : 170;
-  if (umbral < 130)
-    umbral = 130;
-  if (umbral > 550)
-    umbral = 550;
 
-  for (int i = 0; i < PIXELES; i++)
-    borde[i] = magnitud[i] >= umbral;
+  // Gradientes de Sobel.
+  for (int y = 1; y < LADO_PORTADA - 1; y++) {
+    for (int x = 1; x < LADO_PORTADA - 1; x++) {
+      int i = y * LADO_PORTADA + x;
+      int gx = -suave[i - LADO_PORTADA - 1] + suave[i - LADO_PORTADA + 1] -
+               2 * suave[i - 1] + 2 * suave[i + 1] -
+               suave[i + LADO_PORTADA - 1] + suave[i + LADO_PORTADA + 1];
+      int gy = -suave[i - LADO_PORTADA - 1] - 2 * suave[i - LADO_PORTADA] -
+               suave[i - LADO_PORTADA + 1] + suave[i + LADO_PORTADA - 1] +
+               2 * suave[i + LADO_PORTADA] + suave[i + LADO_PORTADA + 1];
+      gx_buf[i] = (signed short)gx;
+      gy_buf[i] = (signed short)gy;
+      magnitud[i] = (unsigned short)(abs(gx) + abs(gy));
+    }
+  }
+
+  // Supresion de no-maximos (NMS) para adelgazar contornos a 1 pixel.
+  int hist[2048] = {0};
+  int total_nms = 0;
+  for (int y = 2; y < LADO_PORTADA - 2; y++) {
+    for (int x = 2; x < LADO_PORTADA - 2; x++) {
+      int i = y * LADO_PORTADA + x;
+      unsigned short m = magnitud[i];
+      if (m == 0)
+        continue;
+      int gx = gx_buf[i];
+      int gy = gy_buf[i];
+      int ax = abs(gx);
+      int ay = abs(gy);
+      unsigned short n1, n2;
+
+      if (ay * 5 <= ax * 2) {
+        n1 = magnitud[i - 1];
+        n2 = magnitud[i + 1];
+      } else if (ax * 5 <= ay * 2) {
+        n1 = magnitud[i - LADO_PORTADA];
+        n2 = magnitud[i + LADO_PORTADA];
+      } else if ((gx > 0 && gy > 0) || (gx < 0 && gy < 0)) {
+        n1 = magnitud[i - LADO_PORTADA - 1];
+        n2 = magnitud[i + LADO_PORTADA + 1];
+      } else {
+        n1 = magnitud[i - LADO_PORTADA + 1];
+        n2 = magnitud[i + LADO_PORTADA - 1];
+      }
+
+      if (m >= n1 && m >= n2) {
+        nms[i] = m;
+        int bin = m < 2048 ? m : 2047;
+        hist[bin]++;
+        total_nms++;
+      }
+    }
+  }
+
+  // Umbral por percentil sobre maximos locales + histeresis estilo Canny.
+  int umbral_alto = 90;
+  if (total_nms > 0) {
+    int objetivo_bin = (total_nms * 68) / 100;
+    int acum = 0;
+    for (int b = 0; b < 2048; b++) {
+      acum += hist[b];
+      if (acum >= objetivo_bin) {
+        umbral_alto = b;
+        break;
+      }
+    }
+  }
+  if (umbral_alto < 45)
+    umbral_alto = 45;
+  if (umbral_alto > 200)
+    umbral_alto = 200;
+  int umbral_bajo = (umbral_alto * 40) / 100;
+  if (umbral_bajo < 22)
+    umbral_bajo = 22;
+
+  int cabeza = 0, fin = 0;
+  for (int y = 2; y < LADO_PORTADA - 2; y++) {
+    for (int x = 2; x < LADO_PORTADA - 2; x++) {
+      int i = y * LADO_PORTADA + x;
+      if (nms[i] >= umbral_alto) {
+        borde[i] = 1;
+        cola[fin++] = i;
+      }
+    }
+  }
+
+  while (cabeza < fin) {
+    int i = cola[cabeza++];
+    int x = i % LADO_PORTADA;
+    int y = i / LADO_PORTADA;
+    for (int dy = -1; dy <= 1; dy++) {
+      int ny = y + dy;
+      if (ny < 2 || ny >= LADO_PORTADA - 2)
+        continue;
+      for (int dx = -1; dx <= 1; dx++) {
+        int nx = x + dx;
+        if (nx < 2 || nx >= LADO_PORTADA - 2)
+          continue;
+        int ni = ny * LADO_PORTADA + nx;
+        if (!borde[ni] && nms[ni] >= umbral_bajo) {
+          borde[ni] = 1;
+          cola[fin++] = ni;
+        }
+      }
+    }
+  }
 
   // Orden izquierdo -> derecho: fusionar tramos verticales contiguos del mismo
   // color para reducir segmentos y acelerar Bresenham.
@@ -183,8 +287,13 @@ int cargar_portada(Portada *p, SDL_Renderer *render, const char *ruta) {
   }
 
   free(gris);
+  free(suave);
+  free(gx_buf);
+  free(gy_buf);
   free(magnitud);
+  free(nms);
   free(borde);
+  free(cola);
   SDL_FreeSurface(redimensionada);
   p->disponible = 1;
   reiniciar_reconstruccion(p);
