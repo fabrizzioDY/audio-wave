@@ -70,16 +70,11 @@ void liberar_portada(Portada *p) {
 void reiniciar_reconstruccion(Portada *p) {
   if (!p->disponible)
     return;
-  SDL_PixelFormat *fmt = SDL_AllocFormat(SDL_PIXELFORMAT_RGBA32);
-  if (!fmt)
-    return;
-  Uint32 fondo = SDL_MapRGBA(fmt, 18, 26, 39, 255);
   for (int i = 0; i < PIXELES; i++)
-    p->lienzo[i] = fondo;
-  SDL_FreeFormat(fmt);
+    p->lienzo[i] = p->fondo;
   p->mostrados = 0;
   SDL_UpdateTexture(p->reconstruccion, NULL, p->lienzo,
-                    LADO_PORTADA * sizeof(Uint32));
+                    LADO_PORTADA * (int)sizeof(Uint32));
 }
 
 int cargar_portada(Portada *p, SDL_Renderer *render, const char *ruta) {
@@ -107,7 +102,7 @@ int cargar_portada(Portada *p, SDL_Renderer *render, const char *ruta) {
   p->imagen = SDL_CreateTextureFromSurface(render, redimensionada);
   p->reconstruccion =
       SDL_CreateTexture(render, SDL_PIXELFORMAT_RGBA32,
-                        SDL_TEXTUREACCESS_STATIC, LADO_PORTADA, LADO_PORTADA);
+                        SDL_TEXTUREACCESS_STREAMING, LADO_PORTADA, LADO_PORTADA);
   p->contornos = calloc(MAX_CONTORNOS, sizeof(Segmento));
   p->lienzo = malloc(PIXELES * sizeof(Uint32));
   unsigned char *gris = malloc(PIXELES);
@@ -127,6 +122,7 @@ int cargar_portada(Portada *p, SDL_Renderer *render, const char *ruta) {
   Uint32 *pixeles = (Uint32 *)redimensionada->pixels;
   int paso = redimensionada->pitch / (int)sizeof(Uint32);
   SDL_PixelFormat *formato = redimensionada->format;
+  p->fondo = SDL_MapRGBA(formato, 18, 26, 39, 255);
 
   for (int y = 0; y < LADO_PORTADA; y++) {
     for (int x = 0; x < LADO_PORTADA; x++) {
@@ -164,19 +160,25 @@ int cargar_portada(Portada *p, SDL_Renderer *render, const char *ruta) {
   for (int i = 0; i < PIXELES; i++)
     borde[i] = magnitud[i] >= umbral;
 
-  // Orden izquierdo -> derecho: la portada se reconstruye con el avance.
+  // Orden izquierdo -> derecho: fusionar tramos verticales contiguos del mismo
+  // color para reducir segmentos y acelerar Bresenham.
   for (int x = 1; x < LADO_PORTADA - 2; x++) {
-    for (int y = 1; y < LADO_PORTADA - 2; y++) {
+    int y = 1;
+    while (y < LADO_PORTADA - 2) {
       int i = y * LADO_PORTADA + x;
-      if (!borde[i])
+      if (!borde[i]) {
+        y++;
         continue;
+      }
       Uint32 color = color_contorno(pixeles[y * paso + x], formato);
-      if (borde[i + 1])
-        agregar_segmento(p, x, y, x + 1, y, color);
-      if (borde[i + LADO_PORTADA])
-        agregar_segmento(p, x, y, x, y + 1, color);
-      if (!borde[i + 1] && !borde[i + LADO_PORTADA])
-        agregar_segmento(p, x, y, x, y, color);
+      int y_fin = y;
+      while (y_fin + 1 < LADO_PORTADA - 2 &&
+             borde[(y_fin + 1) * LADO_PORTADA + x] &&
+             color_contorno(pixeles[(y_fin + 1) * paso + x], formato) == color) {
+        y_fin++;
+      }
+      agregar_segmento(p, x, y, x, y_fin, color);
+      y = y_fin + 1;
     }
   }
 
@@ -202,9 +204,38 @@ void avanzar_reconstruccion(Portada *p, double avance) {
   if (objetivo == p->mostrados)
     return;
 
-  while (p->mostrados < objetivo)
-    linea_bresenham(p->lienzo, p->contornos[p->mostrados++]);
+  int min_x = LADO_PORTADA, min_y = LADO_PORTADA;
+  int max_x = -1, max_y = -1;
 
-  SDL_UpdateTexture(p->reconstruccion, NULL, p->lienzo,
-                    LADO_PORTADA * sizeof(Uint32));
+  while (p->mostrados < objetivo) {
+    Segmento seg = p->contornos[p->mostrados++];
+    linea_bresenham(p->lienzo, seg);
+    int sx1 = seg.x1 < seg.x2 ? seg.x1 : seg.x2;
+    int sx2 = seg.x1 > seg.x2 ? seg.x1 : seg.x2;
+    int sy1 = seg.y1 < seg.y2 ? seg.y1 : seg.y2;
+    int sy2 = seg.y1 > seg.y2 ? seg.y1 : seg.y2;
+    if (sx1 < min_x)
+      min_x = sx1;
+    if (sx2 > max_x)
+      max_x = sx2;
+    if (sy1 < min_y)
+      min_y = sy1;
+    if (sy2 > max_y)
+      max_y = sy2;
+  }
+
+  if (max_x >= min_x && max_y >= min_y) {
+    if (min_x < 0)
+      min_x = 0;
+    if (min_y < 0)
+      min_y = 0;
+    if (max_x >= LADO_PORTADA)
+      max_x = LADO_PORTADA - 1;
+    if (max_y >= LADO_PORTADA)
+      max_y = LADO_PORTADA - 1;
+    SDL_Rect dirty = {min_x, min_y, max_x - min_x + 1, max_y - min_y + 1};
+    SDL_UpdateTexture(p->reconstruccion, &dirty,
+                      p->lienzo + dirty.y * LADO_PORTADA + dirty.x,
+                      LADO_PORTADA * (int)sizeof(Uint32));
+  }
 }

@@ -18,6 +18,7 @@ typedef struct {
   SDL_Texture *reconstruccion;
   Segmento *contornos;
   Uint32 *lienzo;
+  Uint32 fondo;
   int cantidad;
   int mostrados;
   int disponible;

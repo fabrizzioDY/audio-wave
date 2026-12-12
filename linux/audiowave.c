@@ -21,6 +21,31 @@
 #define ALTO 800
 #define MUESTRAS 1024
 
+typedef enum {
+    TX_TITULO = 0,
+    TX_AYUDA,
+    TX_NOMBRE,
+    TX_AVISO,
+    TX_LBL_ORIG,
+    TX_LBL_REC,
+    TX_SIN_ORIG,
+    TX_SIN_REC,
+    TX_LBL_ONDA,
+    TX_TIEMPO,
+    TX_ALGORITMO,
+    TX_VOLUMEN,
+    TX_BTN_MENOS,
+    TX_BTN_MAS,
+    TX_COUNT
+} TextoSlot;
+
+typedef struct {
+    SDL_Texture *tex;
+    int w;
+    int h;
+    char texto[256];
+} TextoCache;
+
 // Estado de la aplicacion
 
 typedef struct {
@@ -32,6 +57,7 @@ typedef struct {
 
     Mix_Music *musica;
     Portada portada;
+    TextoCache textos[TX_COUNT];
 
     float muestras[MUESTRAS];
     unsigned int indice;
@@ -251,18 +277,35 @@ static void rectangulo(SDL_Renderer *r, SDL_Rect zona, SDL_Color c) {
     SDL_RenderFillRect(r, &zona);
 }
 
-static void texto(Aplicacion *app, TTF_Font *fuente, const char *cadena,
-                  int x, int y, SDL_Color c) {
+static void texto_cache(Aplicacion *app, TextoSlot slot, TTF_Font *fuente,
+                        const char *cadena, int x, int y, SDL_Color c) {
     if (!fuente || !cadena || !cadena[0]) return;
-    SDL_Surface *superficie = TTF_RenderUTF8_Blended(fuente, cadena, c);
-    if (!superficie) return;
-    SDL_Texture *imagen = SDL_CreateTextureFromSurface(app->render, superficie);
-    if (imagen) {
-        SDL_Rect destino = {x, y, superficie->w, superficie->h};
-        SDL_RenderCopy(app->render, imagen, NULL, &destino);
-        SDL_DestroyTexture(imagen);
+    TextoCache *cache = &app->textos[slot];
+    if (!cache->tex || strncmp(cache->texto, cadena, sizeof(cache->texto)) != 0) {
+        if (cache->tex) {
+            SDL_DestroyTexture(cache->tex);
+            cache->tex = NULL;
+        }
+        SDL_Surface *superficie = TTF_RenderUTF8_Blended(fuente, cadena, c);
+        if (!superficie) return;
+        cache->tex = SDL_CreateTextureFromSurface(app->render, superficie);
+        cache->w = superficie->w;
+        cache->h = superficie->h;
+        SDL_FreeSurface(superficie);
+        if (!cache->tex) return;
+        snprintf(cache->texto, sizeof(cache->texto), "%s", cadena);
     }
-    SDL_FreeSurface(superficie);
+    SDL_Rect destino = {x, y, cache->w, cache->h};
+    SDL_RenderCopy(app->render, cache->tex, NULL, &destino);
+}
+
+static void liberar_textos_cache(Aplicacion *app) {
+    for (int i = 0; i < TX_COUNT; i++) {
+        if (app->textos[i].tex) {
+            SDL_DestroyTexture(app->textos[i].tex);
+            app->textos[i].tex = NULL;
+        }
+    }
 }
 
 static TTF_Font *abrir_fuente(int puntos) {
@@ -287,22 +330,19 @@ static void dibujar_onda(Aplicacion *app) {
 
     SDL_Rect panel = {60, 570, 1080, 140};
     rectangulo(app->render, panel, color(19, 29, 46));
-    texto(app, app->fuente_pequena, "SEÑAL DE AUDIO EN TIEMPO REAL",
-          78, 580, color(147, 210, 226));
+    texto_cache(app, TX_LBL_ONDA, app->fuente_pequena,
+                "SEÑAL DE AUDIO EN TIEMPO REAL",
+                78, 580, color(147, 210, 226));
 
     SDL_SetRenderDrawColor(app->render, 48, 76, 91, 255);
     SDL_RenderDrawLine(app->render, 78, 646, 1122, 646);
     SDL_SetRenderDrawColor(app->render, 75, 225, 170, 255);
-    int anterior_x = 78;
-    int anterior_y = 646;
+    SDL_Point puntos[MUESTRAS];
     for (int i = 0; i < MUESTRAS; i++) {
-        int x = 78 + i * 1044 / (MUESTRAS - 1);
-        int y = 646 - (int)(onda[(indice + i) % MUESTRAS] * 52.0f);
-        if (i > 0)
-            SDL_RenderDrawLine(app->render, anterior_x, anterior_y, x, y);
-        anterior_x = x;
-        anterior_y = y;
+        puntos[i].x = 78 + i * 1044 / (MUESTRAS - 1);
+        puntos[i].y = 646 - (int)(onda[(indice + i) % MUESTRAS] * 52.0f);
     }
+    SDL_RenderDrawLines(app->render, puntos, MUESTRAS);
 }
 
 static void ajustar_volumen(Aplicacion *app, int nuevo_volumen) {
@@ -317,14 +357,17 @@ static void dibujar_volumen(Aplicacion *app) {
     int porcentaje = (app->volumen * 100 + MIX_MAX_VOLUME / 2) / MIX_MAX_VOLUME;
     char etiqueta[24];
     snprintf(etiqueta, sizeof(etiqueta), "VOL %3d%%", porcentaje);
-    texto(app, app->fuente_pequena, etiqueta, 868, 37, color(183, 193, 209));
+    texto_cache(app, TX_VOLUMEN, app->fuente_pequena, etiqueta,
+                868, 37, color(183, 193, 209));
 
     SDL_Rect btn_menos = {965, 34, 24, 24};
     SDL_Rect btn_mas = {1115, 34, 24, 24};
     rectangulo(r, btn_menos, color(21, 31, 48));
     rectangulo(r, btn_mas, color(21, 31, 48));
-    texto(app, app->fuente_pequena, "-", 973, 36, color(225, 232, 240));
-    texto(app, app->fuente_pequena, "+", 1121, 36, color(225, 232, 240));
+    texto_cache(app, TX_BTN_MENOS, app->fuente_pequena, "-",
+                973, 36, color(225, 232, 240));
+    texto_cache(app, TX_BTN_MAS, app->fuente_pequena, "+",
+                1121, 36, color(225, 232, 240));
 
     rectangulo(r, (SDL_Rect){997, 42, 110, 8}, color(48, 65, 82));
     int ancho = (110 * app->volumen) / MIX_MAX_VOLUME;
@@ -337,25 +380,28 @@ static void dibujar_interfaz(Aplicacion *app, double progreso, double posicion) 
     rectangulo(r, (SDL_Rect){0, 0, ANCHO, ALTO}, color(10, 16, 29));
     rectangulo(r, (SDL_Rect){0, 0, ANCHO, 6}, color(62, 218, 170));
 
-    texto(app, app->fuente, "AudioWave", 60, 30, color(94, 236, 195));
+    texto_cache(app, TX_TITULO, app->fuente, "AudioWave",
+                60, 30, color(94, 236, 195));
     dibujar_volumen(app);
-    texto(app, app->fuente_pequena,
-          "O abrir  |  Arrastra audio  |  ESPACIO pausa  |  R repetir  |  ↑/↓ volumen  |  ESC salir",
-          60, 80, color(183, 193, 209));
+    texto_cache(app, TX_AYUDA, app->fuente_pequena,
+                "O abrir  |  Arrastra audio  |  ESPACIO pausa  |  R repetir  |  ↑/↓ volumen  |  ESC salir",
+                60, 80, color(183, 193, 209));
 
     char nombre[85];
     snprintf(nombre, sizeof(nombre), "%.76s", app->musica ? app->nombre :
              "Elige una cancion para comenzar");
-    texto(app, app->fuente_pequena, nombre, 60, 108, color(225, 232, 240));
-    texto(app, app->fuente_pequena, app->aviso, 60, 133,
-          color(122, 174, 194));
+    texto_cache(app, TX_NOMBRE, app->fuente_pequena, nombre,
+                60, 108, color(225, 232, 240));
+    texto_cache(app, TX_AVISO, app->fuente_pequena, app->aviso,
+                60, 133, color(122, 174, 194));
 
     rectangulo(r, (SDL_Rect){60, 164, 510, 385}, color(21, 31, 48));
     rectangulo(r, (SDL_Rect){630, 164, 510, 385}, color(21, 31, 48));
-    texto(app, app->fuente_pequena, "PORTADA ORIGINAL", 80, 177,
-          color(228, 233, 238));
-    texto(app, app->fuente_pequena, "CONTORNOS RECONSTRUIDOS", 650, 177,
-          color(228, 233, 238));
+    texto_cache(app, TX_LBL_ORIG, app->fuente_pequena, "PORTADA ORIGINAL",
+                80, 177, color(228, 233, 238));
+    texto_cache(app, TX_LBL_REC, app->fuente_pequena,
+                "CONTORNOS RECONSTRUIDOS",
+                650, 177, color(228, 233, 238));
 
     SDL_Rect original = {165, 217, LADO_PORTADA, LADO_PORTADA};
     SDL_Rect reconstruida = {735, 217, LADO_PORTADA, LADO_PORTADA};
@@ -366,10 +412,11 @@ static void dibujar_interfaz(Aplicacion *app, double progreso, double posicion) 
     if (app->portada.reconstruccion)
         SDL_RenderCopy(r, app->portada.reconstruccion, NULL, &reconstruida);
     if (!app->portada.disponible) {
-        texto(app, app->fuente_pequena, "Sin portada disponible", 222, 354,
-              color(131, 145, 166));
-        texto(app, app->fuente_pequena, "Sin contornos", 819, 354,
-              color(131, 145, 166));
+        texto_cache(app, TX_SIN_ORIG, app->fuente_pequena,
+                    "Sin portada disponible",
+                    222, 354, color(131, 145, 166));
+        texto_cache(app, TX_SIN_REC, app->fuente_pequena, "Sin contornos",
+                    819, 354, color(131, 145, 166));
     }
 
     dibujar_onda(app);
@@ -383,9 +430,11 @@ static void dibujar_interfaz(Aplicacion *app, double progreso, double posicion) 
     int total = app->duracion > 0 ? (int)app->duracion : 0;
     snprintf(tiempo, sizeof(tiempo), "%02d:%02d / %02d:%02d",
              s / 60, s % 60, total / 60, total % 60);
-    texto(app, app->fuente_pequena, tiempo, 60, 766, color(185, 202, 220));
-    texto(app, app->fuente_pequena, "Contornos: Sobel + Bresenham",
-          780, 766, color(122, 174, 194));
+    texto_cache(app, TX_TIEMPO, app->fuente_pequena, tiempo,
+                60, 766, color(185, 202, 220));
+    texto_cache(app, TX_ALGORITMO, app->fuente_pequena,
+                "Contornos: Sobel + Bresenham",
+                780, 766, color(122, 174, 194));
     SDL_RenderPresent(r);
 }
 
@@ -512,6 +561,7 @@ int main(int argc, char *argv[]) {
             }
         }
 
+        Uint64 frame_inicio = SDL_GetTicks64();
         double posicion = posicion_audio(&app);
         double progreso = app.duracion > 0 ? posicion / app.duracion :
                           (app.musica ? posicion / 180.0 : 0.0);
@@ -519,7 +569,9 @@ int main(int argc, char *argv[]) {
         if (progreso > 1) progreso = 1;
         avanzar_reconstruccion(&app.portada, progreso);
         dibujar_interfaz(&app, progreso, posicion);
-        SDL_Delay(16);
+        Uint64 duracion_frame = SDL_GetTicks64() - frame_inicio;
+        if (duracion_frame < 16)
+            SDL_Delay((Uint32)(16 - duracion_frame));
     }
 
 terminar:
@@ -529,6 +581,7 @@ terminar:
     }
     if (app.musica) Mix_FreeMusic(app.musica);
     liberar_portada(&app.portada);
+    liberar_textos_cache(&app);
     if (app.temporal[0]) {
         char imagen[PATH_MAX];
         snprintf(imagen, sizeof(imagen), "%s/portada.png", app.temporal);
