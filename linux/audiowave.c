@@ -305,14 +305,42 @@ static void dibujar_onda(Aplicacion *app) {
     }
 }
 
+static void ajustar_volumen(Aplicacion *app, int nuevo_volumen) {
+    if (nuevo_volumen < 0) nuevo_volumen = 0;
+    if (nuevo_volumen > MIX_MAX_VOLUME) nuevo_volumen = MIX_MAX_VOLUME;
+    app->volumen = nuevo_volumen;
+    Mix_VolumeMusic(app->volumen);
+}
+
+static void dibujar_volumen(Aplicacion *app) {
+    SDL_Renderer *r = app->render;
+    int porcentaje = (app->volumen * 100 + MIX_MAX_VOLUME / 2) / MIX_MAX_VOLUME;
+    char etiqueta[24];
+    snprintf(etiqueta, sizeof(etiqueta), "VOL %3d%%", porcentaje);
+    texto(app, app->fuente_pequena, etiqueta, 868, 37, color(183, 193, 209));
+
+    SDL_Rect btn_menos = {965, 34, 24, 24};
+    SDL_Rect btn_mas = {1115, 34, 24, 24};
+    rectangulo(r, btn_menos, color(21, 31, 48));
+    rectangulo(r, btn_mas, color(21, 31, 48));
+    texto(app, app->fuente_pequena, "-", 973, 36, color(225, 232, 240));
+    texto(app, app->fuente_pequena, "+", 1121, 36, color(225, 232, 240));
+
+    rectangulo(r, (SDL_Rect){997, 42, 110, 8}, color(48, 65, 82));
+    int ancho = (110 * app->volumen) / MIX_MAX_VOLUME;
+    if (ancho > 0)
+        rectangulo(r, (SDL_Rect){997, 42, ancho, 8}, color(75, 225, 170));
+}
+
 static void dibujar_interfaz(Aplicacion *app, double progreso, double posicion) {
     SDL_Renderer *r = app->render;
     rectangulo(r, (SDL_Rect){0, 0, ANCHO, ALTO}, color(10, 16, 29));
     rectangulo(r, (SDL_Rect){0, 0, ANCHO, 6}, color(62, 218, 170));
 
     texto(app, app->fuente, "AudioWave", 60, 30, color(94, 236, 195));
+    dibujar_volumen(app);
     texto(app, app->fuente_pequena,
-          "O abrir  |  Arrastra audio  |  ESPACIO pausa  |  R repetir  |  ESC salir",
+          "O abrir  |  Arrastra audio  |  ESPACIO pausa  |  R repetir  |  ↑/↓ volumen  |  ESC salir",
           60, 80, color(183, 193, 209));
 
     char nombre[85];
@@ -361,18 +389,21 @@ static void dibujar_interfaz(Aplicacion *app, double progreso, double posicion) 
     SDL_RenderPresent(r);
 }
 
-static void procesar_tecla(Aplicacion *app, SDL_Keycode tecla) {
-    if (tecla == SDLK_SPACE) alternar_pausa(app);
-    if (tecla == SDLK_r) reiniciar_cancion(app);
-    if (tecla == SDLK_o) {
-        char ruta[PATH_MAX] = {0};
-        if (seleccionar_archivo(ruta, sizeof(ruta))) cargar_cancion(app, ruta);
+static void procesar_tecla(Aplicacion *app, SDL_Keycode tecla, int repetida) {
+    if (!repetida) {
+        if (tecla == SDLK_SPACE) alternar_pausa(app);
+        if (tecla == SDLK_r) reiniciar_cancion(app);
+        if (tecla == SDLK_o) {
+            char ruta[PATH_MAX] = {0};
+            if (seleccionar_archivo(ruta, sizeof(ruta))) cargar_cancion(app, ruta);
+        }
     }
-    if (tecla == SDLK_UP || tecla == SDLK_DOWN) {
-        app->volumen += tecla == SDLK_UP ? 8 : -8;
-        if (app->volumen < 0) app->volumen = 0;
-        if (app->volumen > MIX_MAX_VOLUME) app->volumen = MIX_MAX_VOLUME;
-        Mix_VolumeMusic(app->volumen);
+    if (tecla == SDLK_UP || tecla == SDLK_PLUS ||
+        tecla == SDLK_KP_PLUS || tecla == SDLK_EQUALS) {
+        ajustar_volumen(app, app->volumen + 8);
+    } else if (tecla == SDLK_DOWN || tecla == SDLK_MINUS ||
+               tecla == SDLK_KP_MINUS) {
+        ajustar_volumen(app, app->volumen - 8);
     }
 }
 
@@ -427,25 +458,50 @@ int main(int argc, char *argv[]) {
     salida = 0;
 
     int continuar = 1;
+    int arrastrando_volumen = 0;
     while (continuar) {
         SDL_Event evento;
         while (SDL_PollEvent(&evento)) {
             if (evento.type == SDL_QUIT) continuar = 0;
-            if (evento.type == SDL_KEYDOWN && !evento.key.repeat) {
-                if (evento.key.keysym.sym == SDLK_ESCAPE) continuar = 0;
-                else procesar_tecla(&app, evento.key.keysym.sym);
+            if (evento.type == SDL_KEYDOWN) {
+                if (evento.key.keysym.sym == SDLK_ESCAPE && !evento.key.repeat)
+                    continuar = 0;
+                else
+                    procesar_tecla(&app, evento.key.keysym.sym,
+                                   evento.key.repeat);
             }
             if (evento.type == SDL_DROPFILE) {
                 cargar_cancion(&app, evento.drop.file);
                 SDL_free(evento.drop.file);
             }
-            if (evento.type == SDL_MOUSEBUTTONDOWN && app.musica &&
-                app.duracion > 0) {
+            if (evento.type == SDL_MOUSEWHEEL && evento.wheel.y != 0) {
+                ajustar_volumen(&app, app.volumen + evento.wheel.y * 8);
+            }
+            if (evento.type == SDL_MOUSEBUTTONUP) {
+                arrastrando_volumen = 0;
+            }
+            if (evento.type == SDL_MOUSEMOTION && arrastrando_volumen) {
+                float mx, my;
+                SDL_RenderWindowToLogical(app.render, evento.motion.x,
+                                          evento.motion.y, &mx, &my);
+                ajustar_volumen(&app,
+                    (int)lround(((double)mx - 997.0) / 110.0 * MIX_MAX_VOLUME));
+            }
+            if (evento.type == SDL_MOUSEBUTTONDOWN) {
                 float mx, my;
                 // Convertir coordenadas de ventana a coordenadas logicas.
                 SDL_RenderWindowToLogical(app.render, evento.button.x,
                                           evento.button.y, &mx, &my);
-                if (my >= 740 && my <= 757 && mx >= 60 && mx <= 1140) {
+                if (my >= 34 && my <= 58 && mx >= 965 && mx <= 989) {
+                    ajustar_volumen(&app, app.volumen - 8);
+                } else if (my >= 34 && my <= 58 && mx >= 1115 && mx <= 1139) {
+                    ajustar_volumen(&app, app.volumen + 8);
+                } else if (my >= 34 && my <= 58 && mx >= 997 && mx <= 1107) {
+                    arrastrando_volumen = 1;
+                    ajustar_volumen(&app,
+                        (int)lround(((double)mx - 997.0) / 110.0 * MIX_MAX_VOLUME));
+                } else if (app.musica && app.duracion > 0 &&
+                           my >= 740 && my <= 757 && mx >= 60 && mx <= 1140) {
                     double destino = ((double)mx - 60) / 1080 * app.duracion;
                     if (Mix_SetMusicPosition(destino) == 0) {
                         app.inicio_ms = SDL_GetTicks64() - (Uint64)(destino * 1000);
