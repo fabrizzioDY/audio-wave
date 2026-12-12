@@ -36,6 +36,7 @@ typedef enum {
     TX_VOLUMEN,
     TX_BTN_MENOS,
     TX_BTN_MAS,
+    TX_BTN_VISTA,
     TX_COUNT
 } TextoSlot;
 
@@ -71,6 +72,7 @@ typedef struct {
     Uint64 inicio_ms;
     int pausada;
     int volumen;
+    int mostrar_portada;
 } Aplicacion;
 
 // Captura la senal PCM que realmente se esta reproduciendo.
@@ -382,9 +384,17 @@ static void dibujar_interfaz(Aplicacion *app, double progreso, double posicion) 
 
     texto_cache(app, TX_TITULO, app->fuente, "AudioWave",
                 60, 30, color(94, 236, 195));
+
+    SDL_Rect btn_vista = {680, 34, 165, 24};
+    rectangulo(r, btn_vista,
+               app->mostrar_portada ? color(30, 48, 72) : color(21, 31, 48));
+    texto_cache(app, TX_BTN_VISTA, app->fuente_pequena,
+                app->mostrar_portada ? "Ocultar portada" : "Ver portada",
+                app->mostrar_portada ? 696 : 714, 36, color(225, 232, 240));
+
     dibujar_volumen(app);
     texto_cache(app, TX_AYUDA, app->fuente_pequena,
-                "O abrir  |  Arrastra audio  |  ESPACIO pausa  |  R repetir  |  ↑/↓ volumen  |  ESC salir",
+                "O abrir  |  Arrastra audio  |  ESPACIO pausa  |  R repetir  |  V portada  |  ↑/↓ volumen  |  ESC salir",
                 60, 80, color(183, 193, 209));
 
     char nombre[85];
@@ -395,28 +405,44 @@ static void dibujar_interfaz(Aplicacion *app, double progreso, double posicion) 
     texto_cache(app, TX_AVISO, app->fuente_pequena, app->aviso,
                 60, 133, color(122, 174, 194));
 
-    rectangulo(r, (SDL_Rect){60, 164, 510, 385}, color(21, 31, 48));
-    rectangulo(r, (SDL_Rect){630, 164, 510, 385}, color(21, 31, 48));
-    texto_cache(app, TX_LBL_ORIG, app->fuente_pequena, "PORTADA ORIGINAL",
-                80, 177, color(228, 233, 238));
-    texto_cache(app, TX_LBL_REC, app->fuente_pequena,
-                "CONTORNOS RECONSTRUIDOS",
-                650, 177, color(228, 233, 238));
+    if (app->mostrar_portada) {
+        rectangulo(r, (SDL_Rect){60, 164, 510, 385}, color(21, 31, 48));
+        rectangulo(r, (SDL_Rect){630, 164, 510, 385}, color(21, 31, 48));
+        texto_cache(app, TX_LBL_ORIG, app->fuente_pequena, "PORTADA ORIGINAL",
+                    80, 177, color(228, 233, 238));
+        texto_cache(app, TX_LBL_REC, app->fuente_pequena,
+                    "CONTORNOS RECONSTRUIDOS",
+                    650, 177, color(228, 233, 238));
 
-    SDL_Rect original = {165, 217, LADO_PORTADA, LADO_PORTADA};
-    SDL_Rect reconstruida = {735, 217, LADO_PORTADA, LADO_PORTADA};
-    rectangulo(r, original, color(18, 26, 39));
-    rectangulo(r, reconstruida, color(18, 26, 39));
-    if (app->portada.imagen)
-        SDL_RenderCopy(r, app->portada.imagen, NULL, &original);
-    if (app->portada.reconstruccion)
-        SDL_RenderCopy(r, app->portada.reconstruccion, NULL, &reconstruida);
-    if (!app->portada.disponible) {
-        texto_cache(app, TX_SIN_ORIG, app->fuente_pequena,
-                    "Sin portada disponible",
-                    222, 354, color(131, 145, 166));
-        texto_cache(app, TX_SIN_REC, app->fuente_pequena, "Sin contornos",
-                    819, 354, color(131, 145, 166));
+        SDL_Rect original = {165, 217, LADO_PORTADA, LADO_PORTADA};
+        SDL_Rect reconstruida = {735, 217, LADO_PORTADA, LADO_PORTADA};
+        rectangulo(r, original, color(18, 26, 39));
+        rectangulo(r, reconstruida, color(18, 26, 39));
+        if (app->portada.imagen)
+            SDL_RenderCopy(r, app->portada.imagen, NULL, &original);
+        if (app->portada.reconstruccion)
+            SDL_RenderCopy(r, app->portada.reconstruccion, NULL, &reconstruida);
+        if (!app->portada.disponible) {
+            texto_cache(app, TX_SIN_ORIG, app->fuente_pequena,
+                        "Sin portada disponible",
+                        222, 354, color(131, 145, 166));
+            texto_cache(app, TX_SIN_REC, app->fuente_pequena, "Sin contornos",
+                        819, 354, color(131, 145, 166));
+        }
+    } else {
+        rectangulo(r, (SDL_Rect){345, 164, 510, 385}, color(21, 31, 48));
+        texto_cache(app, TX_LBL_REC, app->fuente_pequena,
+                    "CONTORNOS RECONSTRUIDOS",
+                    365, 177, color(228, 233, 238));
+
+        SDL_Rect reconstruida = {450, 217, LADO_PORTADA, LADO_PORTADA};
+        rectangulo(r, reconstruida, color(18, 26, 39));
+        if (app->portada.reconstruccion)
+            SDL_RenderCopy(r, app->portada.reconstruccion, NULL, &reconstruida);
+        if (!app->portada.disponible) {
+            texto_cache(app, TX_SIN_REC, app->fuente_pequena, "Sin contornos",
+                        534, 354, color(131, 145, 166));
+        }
     }
 
     dibujar_onda(app);
@@ -442,6 +468,7 @@ static void procesar_tecla(Aplicacion *app, SDL_Keycode tecla, int repetida) {
     if (!repetida) {
         if (tecla == SDLK_SPACE) alternar_pausa(app);
         if (tecla == SDLK_r) reiniciar_cancion(app);
+        if (tecla == SDLK_v) app->mostrar_portada = !app->mostrar_portada;
         if (tecla == SDLK_o) {
             char ruta[PATH_MAX] = {0};
             if (seleccionar_archivo(ruta, sizeof(ruta))) cargar_cancion(app, ruta);
@@ -541,7 +568,9 @@ int main(int argc, char *argv[]) {
                 // Convertir coordenadas de ventana a coordenadas logicas.
                 SDL_RenderWindowToLogical(app.render, evento.button.x,
                                           evento.button.y, &mx, &my);
-                if (my >= 34 && my <= 58 && mx >= 965 && mx <= 989) {
+                if (my >= 34 && my <= 58 && mx >= 680 && mx <= 845) {
+                    app.mostrar_portada = !app.mostrar_portada;
+                } else if (my >= 34 && my <= 58 && mx >= 965 && mx <= 989) {
                     ajustar_volumen(&app, app.volumen - 8);
                 } else if (my >= 34 && my <= 58 && mx >= 1115 && mx <= 1139) {
                     ajustar_volumen(&app, app.volumen + 8);
