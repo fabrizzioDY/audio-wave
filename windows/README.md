@@ -2,11 +2,13 @@
 
 1. Usa MinGW con `g++` y soporte para C++11 y x86 de 32 bits (`i686` / `mingw32`). El archivo `libs/libbgi.a` es de 32 bits, incluso si Windows es de 64 bits. Un compilador exclusivamente de 64 bits no sirve. `compilar.bat` detecta automáticamente `g++` de 32 bits en el `PATH` o en rutas comunes (`C:\MinGW`, `D:\MinGW`, `C:\msys64\mingw32`, Code::Blocks).
 2. Ejecuta `compilar.bat` y abre `AudioWave.exe`. No necesitas instalar las bibliotecas en MinGW ni descargarlas al compilar.
-3. Pulsa **O**, haz clic en **Abrir** o arrastra uno o varios archivos MP3, WAV o FLAC directamente sobre la ventana de `AudioWave` (o sobre `AudioWave.exe`).
+3. Pulsa **O**, haz clic en **Abrir** o arrastra un archivo MP3, WAV o FLAC sobre la ventana de `AudioWave` o sobre `AudioWave.exe`. Si arrastras varios archivos, solo se abre el primero con una extensión compatible.
 
-## Portadas y lista automática
+AudioWave reproduce una canción a la vez. Al terminar, se detiene o vuelve al inicio si activaste **Repetir canción**. Puedes abrir otra canción en cualquier momento.
 
-Las portadas incrustadas y metadatos (título/artista) en archivos **MP3 (ID3v2)** y **FLAC** se extraen automáticamente sin dependencias externas, generando una paleta dinámica adaptativa al álbum. Al abrir una canción, se detectan las demás pistas MP3, WAV o FLAC de la misma carpeta. Al terminar la canción, se reproduce la siguiente de la lista, salvo que esté activada la repetición de la canción actual.
+## Portadas
+
+Las portadas incrustadas y metadatos (título/artista) en archivos **MP3 (ID3v2)** y **FLAC** se extraen automáticamente sin dependencias externas, generando una paleta dinámica adaptativa al álbum.
 
 Si el audio no tiene portada incrustada, también se admiten `cover.jpg`, `cover.png`, `folder.jpg`, `folder.png`, `front.jpg`, `front.png` y `cover.bmp` junto a la canción (o `ffmpeg.exe` opcional en la misma carpeta o en el `PATH`).
 
@@ -14,7 +16,7 @@ Si el audio no tiene portada incrustada, también se admiten `cover.jpg`, `cover
 
 | Acción | Control |
 | --- | --- |
-| Abrir canción | `O`, botón Abrir, barra superior o arrastrar archivo(s) a la ventana |
+| Abrir canción | `O`, botón Abrir, barra superior o arrastrar un archivo a la ventana |
 | Reproducir o pausar | Botón circular central o `Espacio` |
 | Activar o desactivar la repetición de la canción actual | Botón de bucle o `R` (aparece un `1` al activarla) |
 | Retroceder / avanzar 5 s | Flechas izquierda / derecha |
