@@ -6,7 +6,7 @@
 
 ## Portadas y lista automática
 
-Las portadas incrustadas y metadatos (título/artista) en archivos **MP3 (ID3v2)** y **FLAC** se extraen automáticamente sin dependencias externas, generando una paleta dinámica adaptativa al álbum. Al abrir una canción, se detectan automáticamente las demás pistas MP3/WAV/FLAC de esa misma carpeta para navegar con los controles de anterior, siguiente, aleatorio y repetición.
+Las portadas incrustadas y metadatos (título/artista) en archivos **MP3 (ID3v2)** y **FLAC** se extraen automáticamente sin dependencias externas, generando una paleta dinámica adaptativa al álbum. Al abrir una canción, se detectan las demás pistas MP3, WAV o FLAC de la misma carpeta. Al terminar la canción, se reproduce la siguiente de la lista, salvo que esté activada la repetición de la canción actual.
 
 Si el audio no tiene portada incrustada, también se admiten `cover.jpg`, `cover.png`, `folder.jpg`, `folder.png`, `front.jpg`, `front.png` y `cover.bmp` junto a la canción (o `ffmpeg.exe` opcional en la misma carpeta o en el `PATH`).
 
@@ -15,11 +15,8 @@ Si el audio no tiene portada incrustada, también se admiten `cover.jpg`, `cover
 | Acción | Control |
 | --- | --- |
 | Abrir canción | `O`, botón Abrir, barra superior o arrastrar archivo(s) a la ventana |
-| Aleatorio | Botón 1 (flechas cruzadas) o tecla `S` |
-| Retroceder canción / reiniciar | Botón 2 (`\|<`), tecla `P` o `Re Pág` |
-| Reproducir o pausar | Botón 3 (circular central) o `Espacio` |
-| Pasar canción | Botón 4 (`>\|`), tecla `N` o `Av Pág` |
-| Repetir (ninguna / todas / canción) | Botón 5 (bucle / bucle con `1`) o tecla `R` |
+| Reproducir o pausar | Botón circular central o `Espacio` |
+| Activar o desactivar la repetición de la canción actual | Botón de bucle o `R` (aparece un `1` al activarla) |
 | Retroceder / avanzar 5 s | Flechas izquierda / derecha |
 | Ajustar volumen / Silenciar | `+`, `-`, flechas arriba/abajo, rueda del ratón, deslizador o `M` |
 | Cambiar posición | Clic o arrastre sobre la barra de progreso |

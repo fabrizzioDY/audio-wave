@@ -14,17 +14,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <string>
 #include <vector>
 
 namespace {
 const int width = GlassySurface::width;
 const int height = GlassySurface::height;
-
-enum RepeatMode { REPEAT_NONE = 0, REPEAT_ALL = 1, REPEAT_ONE = 2 };
 
 HWND bgiWindow = nullptr;
 HICON appIconBig = nullptr;
@@ -166,13 +162,8 @@ struct LayoutRects {
   Rect studioWave = {498, 412, 730, 166};
 
   Rect playerBar = {28, 612, 1224, 92};
-  // Exact requested transport order:
-  // 1. Aleatorio | 2. Retroceder | 3. Pausa/Play | 4. Pasar | 5. Repetir
-  Rect btnShuffle = {526, 622, 40, 40};
-  Rect btnPrev = {572, 622, 40, 40};
   Rect btnPlay = {618, 620, 44, 44};
-  Rect btnNext = {668, 622, 40, 40};
-  Rect btnRepeat = {714, 622, 40, 40};
+  Rect btnRepeat = {668, 622, 40, 40};
 
   Rect scrubberHit = {446, 670, 388, 28};
   Rect btnMute = {944, 638, 40, 40};
@@ -190,8 +181,7 @@ struct Player {
 
   std::vector<std::wstring> playlist;
   size_t playlistIndex = 0;
-  bool shuffle = false;
-  RepeatMode repeat = REPEAT_NONE;
+  bool repeatTrack = false;
   bool endHandled = false;
 
   ThemeColors currentTheme = defaultTheme();
@@ -375,61 +365,6 @@ void openDroppedList(Player &player, const std::vector<std::wstring> &paths) {
   }
 }
 
-size_t pickRandomIndex(size_t total, size_t current) {
-  if (total <= 1)
-    return 0;
-  size_t next = (size_t)(std::rand() % (int)(total - 1));
-  return next >= current ? next + 1 : next;
-}
-
-void playNextTrack(Player &player, bool userTriggered) {
-  if (!audio::hasTrack())
-    return;
-  if (player.playlist.size() <= 1) {
-    if (userTriggered || player.repeat != REPEAT_NONE) {
-      audio::restart();
-      resetContourCanvas(player);
-      player.endHandled = false;
-    }
-    return;
-  }
-  size_t nextIdx = player.playlistIndex;
-  if (player.shuffle) {
-    nextIdx = pickRandomIndex(player.playlist.size(), player.playlistIndex);
-  } else if (player.playlistIndex + 1 < player.playlist.size()) {
-    nextIdx = player.playlistIndex + 1;
-  } else if (userTriggered || player.repeat == REPEAT_ALL) {
-    nextIdx = 0;
-  } else {
-    return;
-  }
-  player.playlistIndex = nextIdx;
-  loadTrackInternal(player, player.playlist[nextIdx]);
-}
-
-void playPrevTrack(Player &player) {
-  if (!audio::hasTrack())
-    return;
-  if (audio::position() > 3.0f || player.playlist.size() <= 1) {
-    audio::restart();
-    resetContourCanvas(player);
-    player.endHandled = false;
-    return;
-  }
-  size_t prevIdx = player.shuffle
-                       ? pickRandomIndex(player.playlist.size(),
-                                         player.playlistIndex)
-                       : (player.playlistIndex == 0
-                              ? player.playlist.size() - 1
-                              : player.playlistIndex - 1);
-  player.playlistIndex = prevIdx;
-  loadTrackInternal(player, player.playlist[prevIdx]);
-}
-
-void cycleRepeatMode(Player &player) {
-  player.repeat = static_cast<RepeatMode>((int(player.repeat) + 1) % 3);
-}
-
 void chooseTrack(Player &player) {
   wchar_t path[4096] = {};
   OPENFILENAMEW dialog = {};
@@ -475,11 +410,7 @@ std::wstring buildStatusLine(const Player &player) {
                   (unsigned)player.playlist.size());
     s += L" · Pista " + asciiToWide(buf);
   }
-  if (player.shuffle)
-    s += L" · Aleatorio";
-  if (player.repeat == REPEAT_ALL)
-    s += L" · Repetir todas";
-  else if (player.repeat == REPEAT_ONE)
+  if (player.repeatTrack)
     s += L" · Repetir canción";
   return s;
 }
@@ -497,10 +428,6 @@ bool handleKeyboard(Player &player) {
         audio::seekSeconds(audio::position() - 5.0f);
       else if (arrow == KEY_RIGHT)
         audio::seekSeconds(audio::position() + 5.0f);
-      else if (arrow == KEY_PGUP)
-        playPrevTrack(player);
-      else if (arrow == KEY_PGDN)
-        playNextTrack(player, true);
       continue;
     }
     switch (key) {
@@ -510,21 +437,9 @@ bool handleKeyboard(Player &player) {
     case 'O':
       chooseTrack(player);
       break;
-    case 's':
-    case 'S':
-      player.shuffle = !player.shuffle;
-      break;
-    case 'p':
-    case 'P':
-      playPrevTrack(player);
-      break;
-    case 'n':
-    case 'N':
-      playNextTrack(player, true);
-      break;
     case 'r':
     case 'R':
-      cycleRepeatMode(player);
+      player.repeatTrack = !player.repeatTrack;
       break;
     case 'm':
     case 'M':
@@ -565,19 +480,13 @@ void handleMouse(Player &player, const LayoutRects &ui) {
     getmouseclick(WM_LBUTTONDOWN, x, y);
     if (ui.btnOpen.contains(x, y) || ui.topPill.contains(x, y)) {
       chooseTrack(player);
-    } else if (ui.btnShuffle.contains(x, y)) {
-      player.shuffle = !player.shuffle;
-    } else if (ui.btnPrev.contains(x, y)) {
-      playPrevTrack(player);
     } else if (ui.btnPlay.contains(x, y)) {
       if (audio::hasTrack())
         audio::togglePlayback();
       else
         chooseTrack(player);
-    } else if (ui.btnNext.contains(x, y)) {
-      playNextTrack(player, true);
     } else if (ui.btnRepeat.contains(x, y)) {
-      cycleRepeatMode(player);
+      player.repeatTrack = !player.repeatTrack;
     } else if (ui.scrubberHit.contains(x, y) && audio::duration() > 0.0f) {
       player.draggingSeek = true;
       player.dragSeekFraction =
@@ -873,44 +782,6 @@ void drawTransportIcons(GlassySurface &surf, const Player &player,
       surf.drawSoftCircle(cx, cy, rad, accP[0], accP[1], accP[2], 36);
   };
 
-  // 1. Aleatorio (Shuffle)
-  drawCircleHover(ui.btnShuffle, player.shuffle);
-  {
-    int cx = ui.btnShuffle.x + ui.btnShuffle.w / 2;
-    int cy = ui.btnShuffle.y + ui.btnShuffle.h / 2;
-    int col = player.shuffle
-                  ? acc
-                  : (ui.btnShuffle.contains(mx, my) ? white : muted);
-    setCanvasAlpha(235);
-    // Upper-left to lower-right crossing arrow
-    drawThickLine({cx - 9, cy - 4}, {cx - 3, cy - 4}, col);
-    drawThickLine({cx - 3, cy - 4}, {cx + 3, cy + 4}, col);
-    drawThickLine({cx + 3, cy + 4}, {cx + 7, cy + 4}, col);
-    scanLine({{cx + 5, cy + 1}, {cx + 10, cy + 4}, {cx + 5, cy + 8}}, col);
-    // Lower-left to upper-right crossing arrow
-    drawThickLine({cx - 9, cy + 4}, {cx - 3, cy + 4}, col);
-    drawThickLine({cx - 3, cy + 4}, {cx + 3, cy - 4}, col);
-    drawThickLine({cx + 3, cy - 4}, {cx + 7, cy - 4}, col);
-    scanLine({{cx + 5, cy - 8}, {cx + 10, cy - 4}, {cx + 5, cy - 1}}, col);
-    if (player.shuffle)
-      surf.drawSoftCircle(float(cx), float(cy + 12), 2.1f, accP[0], accP[1],
-                          accP[2], 245);
-  }
-
-  // 2. Retroceder canción (|<)
-  drawCircleHover(ui.btnPrev, false);
-  {
-    int cx = ui.btnPrev.x + ui.btnPrev.w / 2;
-    int cy = ui.btnPrev.y + ui.btnPrev.h / 2;
-    int col = ui.btnPrev.contains(mx, my) ? white : muted;
-    setCanvasAlpha(235);
-    scanLine({{cx - 7, cy - 6}, {cx - 5, cy - 6}, {cx - 5, cy + 7},
-              {cx - 7, cy + 7}},
-             col);
-    scanLine({{cx - 4, cy}, {cx + 7, cy - 6}, {cx + 7, cy + 7}}, col);
-  }
-
-  // 3. Reproducir / Pausa (Play / Pause)
   {
     bool hov = ui.btnPlay.contains(mx, my);
     float sc = (hov && lDown) ? 0.96f : (hov ? 1.04f : 1.0f);
@@ -936,27 +807,12 @@ void drawTransportIcons(GlassySurface &surf, const Player &player,
     }
   }
 
-  // 4. Pasar canción (>|)
-  drawCircleHover(ui.btnNext, false);
-  {
-    int cx = ui.btnNext.x + ui.btnNext.w / 2;
-    int cy = ui.btnNext.y + ui.btnNext.h / 2;
-    int col = ui.btnNext.contains(mx, my) ? white : muted;
-    setCanvasAlpha(235);
-    scanLine({{cx - 7, cy - 6}, {cx - 7, cy + 7}, {cx + 4, cy}}, col);
-    scanLine({{cx + 5, cy - 6}, {cx + 7, cy - 6}, {cx + 7, cy + 7},
-              {cx + 5, cy + 7}},
-             col);
-  }
-
-  // 5. Repetir (No repetir / Repetir todas / Repetir canción [1])
-  bool repActive = (player.repeat != REPEAT_NONE);
-  drawCircleHover(ui.btnRepeat, repActive);
+  drawCircleHover(ui.btnRepeat, player.repeatTrack);
   {
     int cx = ui.btnRepeat.x + ui.btnRepeat.w / 2;
     int cy = ui.btnRepeat.y + ui.btnRepeat.h / 2;
-    int col = repActive ? acc
-                        : (ui.btnRepeat.contains(mx, my) ? white : muted);
+    int col = player.repeatTrack ? acc
+                                 : (ui.btnRepeat.contains(mx, my) ? white : muted);
     setCanvasAlpha(235);
     // Top right-pointing loop segment
     drawThickLine({cx - 7, cy - 1}, {cx - 7, cy - 5}, col);
@@ -966,7 +822,7 @@ void drawTransportIcons(GlassySurface &surf, const Player &player,
     drawThickLine({cx + 7, cy + 1}, {cx + 7, cy + 5}, col);
     drawThickLine({cx + 7, cy + 5}, {cx - 5, cy + 5}, col);
     scanLine({{cx - 4, cy + 1}, {cx - 9, cy + 5}, {cx - 4, cy + 9}}, col);
-    if (repActive)
+    if (player.repeatTrack)
       surf.drawSoftCircle(float(cx), float(cy + 12), 2.1f, accP[0], accP[1],
                           accP[2], 245);
   }
@@ -1004,17 +860,16 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
   int mx = mousex(), my = mousey();
   bool lDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
 
-  // Handle natural track end according to Repeat / Shuffle mode
   if (audio::finished() && !player.draggingSeek) {
     if (!player.endHandled) {
       player.endHandled = true;
-      if (player.repeat == REPEAT_ONE) {
+      if (player.repeatTrack) {
         audio::restart();
         resetContourCanvas(player);
-        player.endHandled = false;
-      } else if (player.repeat == REPEAT_ALL || player.shuffle ||
-                 player.playlistIndex + 1 < player.playlist.size()) {
-        playNextTrack(player, false);
+      } else if (player.playlistIndex + 1 < player.playlist.size()) {
+        size_t next = player.playlistIndex + 1;
+        if (loadTrackInternal(player, player.playlist[next]))
+          player.playlistIndex = next;
       }
     }
   } else if (audio::playing()) {
@@ -1286,8 +1141,7 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Repeat-One "1" badge inside repeat loop
-    if (player.repeat == REPEAT_ONE) {
+    if (player.repeatTrack) {
       surf.drawText(hdc, surf.fonts.badgeSmall, L"1",
                     {ui.btnRepeat.x + 13, ui.btnRepeat.y + 13, 14, 14}, accRef,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1319,7 +1173,6 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
 }
 
 int main() {
-  std::srand((unsigned)std::time(nullptr));
   if (!audio::initialize()) {
     MessageBoxA(nullptr, "No se pudo iniciar el dispositivo de audio.",
                 "AudioWave", MB_ICONERROR);
