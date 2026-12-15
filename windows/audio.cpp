@@ -1,0 +1,127 @@
+#include "audio.h"
+
+#include <algorithm>
+#include <atomic>
+#include <memory>
+
+#define MINIAUDIO_IMPLEMENTATION
+#include "libs/miniaudio.h"
+
+namespace audio {
+namespace {
+ma_engine engine;
+std::unique_ptr<ma_sound> track;
+float length = 0;
+int volumePercent = 100;
+std::atomic<float> samples[sampleCount];
+std::atomic<unsigned> cursor(0);
+
+void capture(void *, float *frames, ma_uint64 count) {
+  unsigned next = cursor.load(std::memory_order_relaxed);
+  for (ma_uint64 i = 0; i < count; i += 8) {
+    float sample = (frames[2 * i] + frames[2 * i + 1]) * 0.5f;
+    samples[next % sampleCount].store(sample, std::memory_order_relaxed);
+    ++next;
+  }
+  cursor.store(next, std::memory_order_release);
+}
+}
+
+bool initialize() {
+  for (auto &sample : samples)
+    std::atomic_init(&sample, 0.0f);
+  ma_engine_config config = ma_engine_config_init();
+  config.channels = 2;
+  config.onProcess = capture;
+  return ma_engine_init(&config, &engine) == MA_SUCCESS;
+}
+
+void shutdown() {
+  if (track) {
+    ma_sound_uninit(track.get());
+    track.reset();
+  }
+  ma_engine_uninit(&engine);
+}
+
+bool open(const std::wstring &path) {
+  std::unique_ptr<ma_sound> next(new ma_sound);
+  unsigned flags = MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION;
+  if (ma_sound_init_from_file_w(&engine, path.c_str(), flags, nullptr, nullptr,
+                                next.get()) != MA_SUCCESS)
+    return false;
+
+  ma_sound_set_volume(next.get(), volumePercent / 100.0f);
+  bool resumePrevious = playing();
+  if (resumePrevious)
+    ma_sound_stop(track.get());
+  if (ma_sound_start(next.get()) != MA_SUCCESS) {
+    if (resumePrevious)
+      ma_sound_start(track.get());
+    ma_sound_uninit(next.get());
+    return false;
+  }
+  if (track)
+    ma_sound_uninit(track.get());
+  track = std::move(next);
+  length = 0;
+  ma_sound_get_length_in_seconds(track.get(), &length);
+  return true;
+}
+
+bool playing() { return track && ma_sound_is_playing(track.get()); }
+
+void togglePlayback() {
+  if (!track)
+    return;
+  if (playing())
+    ma_sound_stop(track.get());
+  else
+    ma_sound_start(track.get());
+}
+
+void restart() {
+  if (!track)
+    return;
+  ma_sound_seek_to_pcm_frame(track.get(), 0);
+  ma_sound_start(track.get());
+}
+
+void seek(float fraction) {
+  if (!track || length <= 0)
+    return;
+  ma_sound_seek_to_second(track.get(),
+                          length * std::max(0.0f, std::min(fraction, 1.0f)));
+  if (ma_sound_at_end(track.get()))
+    ma_sound_start(track.get());
+}
+
+float position() {
+  if (!track)
+    return 0;
+  if (ma_sound_at_end(track.get()))
+    return length;
+  float seconds = 0;
+  ma_sound_get_cursor_in_seconds(track.get(), &seconds);
+  return seconds;
+}
+
+float duration() { return length; }
+
+void setVolume(int percent) {
+  volumePercent = std::max(0, std::min(percent, 100));
+  if (track)
+    ma_sound_set_volume(track.get(), volumePercent / 100.0f);
+}
+
+int volume() { return volumePercent; }
+
+Waveform waveform() {
+  Waveform result;
+  unsigned start = cursor.load(std::memory_order_acquire) % result.size();
+  for (unsigned i = 0; i < result.size(); ++i)
+    result[i] =
+        samples[(start + i) % result.size()].load(std::memory_order_relaxed);
+  return result;
+}
+}
