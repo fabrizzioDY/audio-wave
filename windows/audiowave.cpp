@@ -23,6 +23,8 @@ const int height = GlassySurface::height;
 enum ViewMode { VIEW_STUDIO = 0, VIEW_COMPARE = 1, VIEW_LYRICS = 2 };
 
 HWND bgiWindow = nullptr;
+HICON appIconBig = nullptr;
+HICON appIconSmall = nullptr;
 WNDPROC originalWndProc = nullptr;
 CRITICAL_SECTION dropLock;
 bool dropLockReady = false;
@@ -78,6 +80,32 @@ void attachWindowHooks() {
   dropLockReady = true;
   EnumWindows(findBgiWindowProc, reinterpret_cast<LPARAM>(&bgiWindow));
   if (bgiWindow) {
+    HINSTANCE mod = GetModuleHandleA(nullptr);
+    int bigW = GetSystemMetrics(SM_CXICON), bigH = GetSystemMetrics(SM_CYICON);
+    int smW = GetSystemMetrics(SM_CXSMICON), smH = GetSystemMetrics(SM_CYSMICON);
+    appIconBig = reinterpret_cast<HICON>(
+        LoadImageA(mod, MAKEINTRESOURCEA(101), IMAGE_ICON, bigW, bigH,
+                   LR_DEFAULTCOLOR));
+    appIconSmall = reinterpret_cast<HICON>(
+        LoadImageA(mod, MAKEINTRESOURCEA(101), IMAGE_ICON, smW, smH,
+                   LR_DEFAULTCOLOR));
+    if (!appIconBig) {
+      appIconBig = reinterpret_cast<HICON>(
+          LoadImageA(nullptr, "assets\\audiowave.ico", IMAGE_ICON, bigW, bigH,
+                     LR_LOADFROMFILE));
+    }
+    if (!appIconSmall) {
+      appIconSmall = reinterpret_cast<HICON>(
+          LoadImageA(nullptr, "assets\\audiowave.ico", IMAGE_ICON, smW, smH,
+                     LR_LOADFROMFILE));
+    }
+    if (appIconBig)
+      SendMessageA(bgiWindow, WM_SETICON, ICON_BIG,
+                   reinterpret_cast<LPARAM>(appIconBig));
+    if (appIconSmall)
+      SendMessageA(bgiWindow, WM_SETICON, ICON_SMALL,
+                   reinterpret_cast<LPARAM>(appIconSmall));
+
     DragAcceptFiles(bgiWindow, TRUE);
     originalWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrA(
         bgiWindow, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(audioWaveWndProc)));
@@ -89,6 +117,14 @@ void detachWindowHooks() {
     SetWindowLongPtrA(bgiWindow, GWLP_WNDPROC,
                       reinterpret_cast<LONG_PTR>(originalWndProc));
     originalWndProc = nullptr;
+  }
+  if (appIconBig) {
+    DestroyIcon(appIconBig);
+    appIconBig = nullptr;
+  }
+  if (appIconSmall) {
+    DestroyIcon(appIconSmall);
+    appIconSmall = nullptr;
   }
   if (dropLockReady) {
     DeleteCriticalSection(&dropLock);

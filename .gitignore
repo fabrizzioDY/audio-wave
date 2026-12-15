@@ -3,6 +3,7 @@
 *.o
 *.obj
 linux/audiowave
+windows/build/
 
 # Secretos y variables de entorno
 .env

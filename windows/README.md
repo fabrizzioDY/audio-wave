@@ -36,3 +36,12 @@ Para letras sincronizadas estilo GlassyFlow en la vista **Letras (L)**, coloca u
 - [stb_image](https://github.com/nothings/stb/tree/21866938dc8288aec83f31bb02e655a0d3847cd7): lectura de píxeles de imágenes JPEG, PNG y BMP.
 
 Las licencias originales están en `libs/LICENSE.*`.
+
+## Solución al bloqueo de Control de aplicaciones en Windows 11 (Evento 3077)
+
+Si `compilar.bat` genera `AudioWave.exe` correctamente pero al ejecutarlo aparece *"Una directiva de Control de aplicaciones bloqueó este archivo"* (Visor de eventos `Microsoft-Windows-CodeIntegrity/Operational`, ID `3077`, Policy `{0283ac0f-fff1-49ae-ada1-8a933130cad6}`), se trata de **Control inteligente de aplicaciones (Smart App Control)** de Windows 11 bloqueando binarios `.exe` nuevos compilados localmente sin firma digital comercial:
+
+1. Si descargaste MinGW en un `.zip`/`.7z` desde el navegador, instálalo desde un instalador oficial (por ejemplo MSYS2 `mingw32` o `winget`) o desbloquea el archivo descargado en *Propiedades → Desbloquear* antes de descomprimirlo para evitar que el compilador herede marca de descarga web.
+2. Si *Control inteligente de aplicaciones* está en modo **Activado** en una PC usada para compilar programas C/C++ propios, ve a **Seguridad de Windows → Control de aplicaciones y navegador → Configuración de Control inteligente de aplicaciones** y desactívalo según la recomendación oficial de Microsoft para entornos de desarrollo local.
+
+Usa `compilar.bat --rebuild` si deseas forzar una recompilación completa desde cero (por defecto `build\audio.o` y `build\portada.o` se reutilizan para recompilar en pocos segundos).
