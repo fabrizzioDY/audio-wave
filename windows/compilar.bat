@@ -37,7 +37,7 @@ if not defined CXX (
 
 echo Compilando con: %CXX%
 "%CXX%" -m32 -march=i686 -std=gnu++11 -D_GLIBCXX_USE_CXX11_ABI=0 -DNOMINMAX -O2 -Wall -Wextra -Ilibs ^
-    audiowave.cpp audio.cpp portada.cpp primitivas.cpp ^
+    audiowave.cpp audio.cpp interfaz.cpp portada.cpp primitivas.cpp ^
     -o AudioWave.exe ^
     -static libs\libbgi.a -lgdi32 -lcomdlg32 -luuid -loleaut32 -lole32 -lwinmm -lshell32
 

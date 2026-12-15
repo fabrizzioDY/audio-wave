@@ -1,7 +1,9 @@
+#define _USE_MATH_DEFINES
 #include "audio.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <memory>
 
 #define MINIAUDIO_IMPLEMENTATION
@@ -79,6 +81,8 @@ bool open(const std::wstring &path) {
   return true;
 }
 
+bool hasTrack() { return track != nullptr; }
+
 bool playing() { return track && ma_sound_is_playing(track.get()); }
 
 void togglePlayback() {
@@ -106,6 +110,12 @@ void seek(float fraction) {
   ma_sound_seek_to_second(track.get(), length * clamped);
   if (wasAtEnd && clamped < 1.0f)
     ma_sound_start(track.get());
+}
+
+void seekSeconds(float seconds) {
+  if (!track || length <= 0)
+    return;
+  seek(seconds / length);
 }
 
 float position() {
@@ -136,5 +146,55 @@ Waveform waveform() {
         samples[(start + i) % result.size()].load(std::memory_order_relaxed) /
         32767.0f;
   return result;
+}
+
+Spectrum spectrum() {
+  Spectrum bands = {};
+  if (!playing())
+    return bands;
+
+  const size_t N = 256;
+  static float hann[N];
+  static float coeffs[bandCount];
+  static bool ready = false;
+  if (!ready) {
+    for (size_t i = 0; i < N; ++i)
+      hann[i] = 0.5f * (1.0f - std::cos(2.0f * float(M_PI) * i / (N - 1)));
+    const float fMin = 0.012f;
+    const float fMax = 0.44f;
+    for (unsigned b = 0; b < bandCount; ++b) {
+      float t = float(b) / float(bandCount - 1);
+      float freq = fMin * std::pow(fMax / fMin, t);
+      coeffs[b] = 2.0f * std::cos(2.0f * float(M_PI) * freq);
+    }
+    ready = true;
+  }
+
+  float windowed[N];
+  unsigned cur = cursor.load(std::memory_order_acquire);
+  size_t base = (cur + sampleCount - N) % sampleCount;
+  for (size_t i = 0; i < N; ++i) {
+    float s =
+        samples[(base + i) % sampleCount].load(std::memory_order_relaxed) /
+        32767.0f;
+    windowed[i] = s * hann[i];
+  }
+
+  for (unsigned b = 0; b < bandCount; ++b) {
+    float c = coeffs[b];
+    float s1 = 0.0f, s2 = 0.0f;
+    for (size_t i = 0; i < N; ++i) {
+      float s0 = windowed[i] + c * s1 - s2;
+      s2 = s1;
+      s1 = s0;
+    }
+    float power = s1 * s1 + s2 * s2 - c * s1 * s2;
+    if (power < 0.0f)
+      power = 0.0f;
+    float mag = std::sqrt(power) / (N * 0.22f);
+    float tilt = 1.0f + 1.6f * (float(b) / float(bandCount - 1));
+    bands[b] = std::min(1.0f, std::sqrt(mag * tilt));
+  }
+  return bands;
 }
 }
