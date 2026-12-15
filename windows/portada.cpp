@@ -192,122 +192,6 @@ std::wstring decodeId3Text(const unsigned char *data, size_t len,
   return {};
 }
 
-bool parseLrcTimestamp(const std::wstring &s, size_t pos, size_t &nextPos,
-                       float &seconds) {
-  if (pos >= s.size() || s[pos] != L'[')
-    return false;
-  size_t close = s.find(L']', pos + 1);
-  if (close == std::wstring::npos || close <= pos + 3)
-    return false;
-  std::wstring body = s.substr(pos + 1, close - pos - 1);
-  size_t colon = body.find(L':');
-  if (colon == std::wstring::npos || colon == 0)
-    return false;
-  for (size_t i = 0; i < colon; ++i)
-    if (body[i] < L'0' || body[i] > L'9')
-      return false;
-  int minutes = 0;
-  for (size_t i = 0; i < colon; ++i)
-    minutes = minutes * 10 + (body[i] - L'0');
-
-  size_t secStart = colon + 1;
-  size_t dot = body.find_first_of(L".:", secStart);
-  std::wstring secPart =
-      (dot == std::wstring::npos) ? body.substr(secStart)
-                                  : body.substr(secStart, dot - secStart);
-  if (secPart.empty())
-    return false;
-  int secs = 0;
-  for (wchar_t ch : secPart) {
-    if (ch < L'0' || ch > L'9')
-      return false;
-    secs = secs * 10 + (ch - L'0');
-  }
-  float frac = 0.0f;
-  if (dot != std::wstring::npos && dot + 1 < body.size()) {
-    float div = 10.0f;
-    for (size_t i = dot + 1; i < body.size(); ++i) {
-      if (body[i] < L'0' || body[i] > L'9')
-        return false;
-      frac += float(body[i] - L'0') / div;
-      div *= 10.0f;
-    }
-  }
-  seconds = minutes * 60.0f + float(secs) + frac;
-  nextPos = close + 1;
-  return true;
-}
-
-void parseLyricsText(const std::wstring &content,
-                     std::vector<LyricLine> &out) {
-  out.clear();
-  std::vector<LyricLine> plainLines;
-  size_t pos = 0;
-  while (pos < content.size()) {
-    size_t eol = content.find(L'\n', pos);
-    std::wstring line = (eol == std::wstring::npos)
-                            ? content.substr(pos)
-                            : content.substr(pos, eol - pos);
-    pos = (eol == std::wstring::npos) ? content.size() : eol + 1;
-    line = trimWide(line);
-    if (line.empty())
-      continue;
-
-    std::vector<float> stamps;
-    size_t cursor = 0;
-    float ts = 0.0f;
-    size_t nextCursor = 0;
-    while (parseLrcTimestamp(line, cursor, nextCursor, ts)) {
-      stamps.push_back(ts);
-      cursor = nextCursor;
-    }
-    if (!stamps.empty()) {
-      std::wstring text = trimWide(line.substr(cursor));
-      if (text.empty())
-        continue;
-      bool bg = text.size() >= 2 && text.front() == L'(' && text.back() == L')';
-      for (float t : stamps)
-        out.push_back({t, text, bg});
-    } else if (line.front() != L'[') {
-      bool bg = line.size() >= 2 && line.front() == L'(' && line.back() == L')';
-      plainLines.push_back({-1.0f, line, bg});
-    }
-  }
-  if (!out.empty()) {
-    std::sort(out.begin(), out.end(), [](const LyricLine &a, const LyricLine &b) {
-      return a.time < b.time;
-    });
-  } else if (!plainLines.empty()) {
-    out = std::move(plainLines);
-  }
-}
-
-void loadLrcFile(const std::wstring &track, std::vector<LyricLine> &out) {
-  size_t dot = track.find_last_of(L'.');
-  size_t sep = track.find_last_of(L"\\/");
-  if (dot == std::wstring::npos ||
-      (sep != std::wstring::npos && dot < sep))
-    return;
-  std::wstring lrcPath = track.substr(0, dot) + L".lrc";
-  FILE *file = _wfopen(lrcPath.c_str(), L"rb");
-  if (!file)
-    return;
-  std::fseek(file, 0, SEEK_END);
-  long sz = std::ftell(file);
-  if (sz <= 0 || sz > 512 * 1024) {
-    std::fclose(file);
-    return;
-  }
-  std::fseek(file, 0, SEEK_SET);
-  std::vector<char> raw((size_t)sz);
-  size_t got = std::fread(raw.data(), 1, (size_t)sz, file);
-  std::fclose(file);
-  if (got == 0)
-    return;
-  std::wstring text = decodeUtf8OrAnsi(raw.data(), got);
-  parseLyricsText(text, out);
-}
-
 Pixel boostColor(Pixel p, float minSat, float minVal, float maxVal) {
   float r = p[0] / 255.0f, g = p[1] / 255.0f, b = p[2] / 255.0f;
   float mx = std::max(r, std::max(g, b));
@@ -450,7 +334,6 @@ Image embeddedTagData(const std::wstring &track, Cover &cover) {
   unsigned char header[10] = {};
   size_t got = std::fread(header, 1, sizeof(header), file);
   Image result;
-  std::wstring usltText;
 
   if (got == 10 && header[0] == 'I' && header[1] == 'D' && header[2] == '3' &&
       (header[3] == 2 || header[3] == 3 || header[3] == 4)) {
@@ -526,12 +409,6 @@ Image embeddedTagData(const std::wstring &track, Cover &cover) {
             } else if (hdr[0] == 'T' && hdr[1] == 'P' && hdr[2] == 'E' &&
                        hdr[3] == '1' && p + 1 < end && cover.artist.empty()) {
               cover.artist = decodeId3Text(&tag[p + 1], end - p - 1, tag[p]);
-            } else if (hdr[0] == 'U' && hdr[1] == 'S' && hdr[2] == 'L' &&
-                       hdr[3] == 'T' && p + 4 < end && usltText.empty()) {
-              unsigned char enc = tag[p];
-              size_t lp = skipTextField(tag.data(), p + 4, end, enc);
-              if (lp < end)
-                usltText = decodeId3Text(&tag[lp], end - lp, enc);
             }
             pos += frameSize;
           }
@@ -593,8 +470,6 @@ Image embeddedTagData(const std::wstring &track, Cover &cover) {
                 cover.title = trimWide(decodeUtf8OrAnsi(val.data(), val.size()));
               else if (key == "ARTIST" && cover.artist.empty())
                 cover.artist = trimWide(decodeUtf8OrAnsi(val.data(), val.size()));
-              else if (key == "LYRICS" && usltText.empty())
-                usltText = decodeUtf8OrAnsi(val.data(), val.size());
             }
           }
         } else {
@@ -608,9 +483,6 @@ Image embeddedTagData(const std::wstring &track, Cover &cover) {
   }
 
   std::fclose(file);
-  loadLrcFile(track, cover.lyrics);
-  if (cover.lyrics.empty() && !usltText.empty())
-    parseLyricsText(usltText, cover.lyrics);
   return result;
 }
 

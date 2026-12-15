@@ -85,6 +85,8 @@ bool hasTrack() { return track != nullptr; }
 
 bool playing() { return track && ma_sound_is_playing(track.get()); }
 
+bool finished() { return track && ma_sound_at_end(track.get()) != 0; }
+
 void togglePlayback() {
   if (!track)
     return;

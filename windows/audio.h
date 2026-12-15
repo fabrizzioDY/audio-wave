@@ -14,6 +14,7 @@ void shutdown();
 bool open(const std::wstring &path);
 bool hasTrack();
 bool playing();
+bool finished();
 void togglePlayback();
 void restart();
 void seek(float fraction);

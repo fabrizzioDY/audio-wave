@@ -6,8 +6,6 @@
 #include <cmath>
 #include <cstring>
 
-// Exported by WinBGIm (libs/libbgi.a): acquires and releases the active
-// offscreen page HDC once per frame instead of per pixel.
 HDC BGI__GetWinbgiDC(HWND hWnd = nullptr);
 void BGI__ReleaseWinbgiDC(HWND hWnd = nullptr);
 
@@ -40,11 +38,10 @@ inline float roundedBoxSdf(float px, float py, float halfW, float halfH,
   return std::sqrt(ox * ox + oy * oy) + inside - r;
 }
 
-HFONT makeFont(const wchar_t *family, int heightPx, int weight,
-               DWORD quality = CLEARTYPE_QUALITY) {
+HFONT makeFont(const wchar_t *family, int heightPx, int weight) {
   return CreateFontW(-heightPx, 0, 0, 0, weight, FALSE, FALSE, FALSE,
                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                     quality, DEFAULT_PITCH | FF_SWISS, family);
+                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, family);
 }
 }
 
@@ -57,21 +54,12 @@ void FontSet::init() {
   caption = makeFont(L"Segoe UI", 12, FW_MEDIUM);
   tabular = makeFont(L"Consolas", 13, FW_BOLD);
   tabularBig = makeFont(L"Consolas", 26, FW_BOLD);
-  lyricActive = makeFont(L"Segoe UI", 28, FW_EXTRABOLD);
-  lyricInactive = makeFont(L"Segoe UI", 22, FW_SEMIBOLD);
-  lyricSub = makeFont(L"Segoe UI", 17, FW_MEDIUM);
-  lyricBlurActive = makeFont(L"Segoe UI", 28, FW_EXTRABOLD, ANTIALIASED_QUALITY);
-  lyricBlurInactive =
-      makeFont(L"Segoe UI", 22, FW_SEMIBOLD, ANTIALIASED_QUALITY);
-  lyricBlurSub = makeFont(L"Segoe UI", 17, FW_MEDIUM, ANTIALIASED_QUALITY);
+  badgeSmall = makeFont(L"Segoe UI", 10, FW_BOLD);
 }
 
 void FontSet::shutdown() {
-  HFONT *all[] = {&brand,         &titleLarge,        &heading,
-                  &bodyBold,      &body,              &caption,
-                  &tabular,       &tabularBig,        &lyricActive,
-                  &lyricInactive, &lyricSub,          &lyricBlurActive,
-                  &lyricBlurInactive, &lyricBlurSub};
+  HFONT *all[] = {&brand,   &titleLarge, &heading,    &bodyBold, &body,
+                  &caption, &tabular,    &tabularBig, &badgeSmall};
   for (HFONT *f : all) {
     if (*f) {
       DeleteObject(*f);
@@ -106,7 +94,6 @@ ThemeColors themeFromCover(const Cover &cover) {
           (float)cover.palette[3][2]};
   t.accent = t.c0;
   t.accent2 = t.c1;
-  // Tinted secondary text derived from foreground white + 14% cover accent hue
   t.textSecondary = {172.0f + t.accent.r * 0.14f, 172.0f + t.accent.g * 0.14f,
                      172.0f + t.accent.b * 0.14f};
   return t;
@@ -136,53 +123,24 @@ int toBgiColor(const ColorF &c) {
 
 void GlassySurface::init() {
   pixels.assign(size_t(width * height), 0x0A0E18u);
+  backdropCache.assign(size_t(width * height), 0x0A0E18u);
   ambientGrid.assign(size_t(gridW * gridH), {10.0f, 14.0f, 24.0f});
   frostedGrid.assign(size_t(gridW * gridH), {10.0f, 14.0f, 24.0f});
   blurScratch.assign(size_t(gridW * gridH), {10.0f, 14.0f, 24.0f});
+  bakedLayout.assign(size_t(width * height), BakedPixel{0, 0, 0, 0, 0, 0});
+  blockFlags.assign(size_t(gridW * gridH), 0);
+  lastBackdropTime = -10.0f;
+  lastBackdropVersion = 0xFFFFFFFFu;
   fonts.init();
-
-  HDC screenDC = GetDC(nullptr);
-  blurDC = CreateCompatibleDC(screenDC);
-  ReleaseDC(nullptr, screenDC);
-  if (blurDC) {
-    BITMAPINFO bmi = {};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = blurW;
-    bmi.bmiHeader.biHeight = -blurH;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    void *bits = nullptr;
-    blurBmp = CreateDIBSection(blurDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (blurBmp && bits) {
-      blurOldBmp = (HBITMAP)SelectObject(blurDC, blurBmp);
-      blurBits = static_cast<unsigned int *>(bits);
-      SetBkMode(blurDC, TRANSPARENT);
-    }
-  }
-  alphaBufA.assign(size_t(blurW * blurH), 0);
-  alphaBufB.assign(size_t(blurW * blurH), 0);
 }
 
-void GlassySurface::shutdown() {
-  if (blurDC) {
-    if (blurOldBmp)
-      SelectObject(blurDC, blurOldBmp);
-    if (blurBmp)
-      DeleteObject(blurBmp);
-    DeleteDC(blurDC);
-  }
-  blurDC = nullptr;
-  blurBmp = nullptr;
-  blurOldBmp = nullptr;
-  blurBits = nullptr;
-  fonts.shutdown();
-}
+void GlassySurface::shutdown() { fonts.shutdown(); }
 
 inline void GlassySurface::blendPixel(int x, int y, unsigned char r,
                                       unsigned char g, unsigned char b,
                                       unsigned char alpha) {
-  if (x < 0 || y < 0 || x >= width || y >= height || alpha == 0)
+  if ((unsigned)x >= (unsigned)width || (unsigned)y >= (unsigned)height ||
+      alpha == 0)
     return;
   unsigned int &dst = pixels[size_t(y * width + x)];
   if (alpha == 255) {
@@ -190,43 +148,131 @@ inline void GlassySurface::blendPixel(int x, int y, unsigned char r,
     return;
   }
   unsigned int a = alpha;
-  unsigned int inv = 255u - a;
-  unsigned int dr = (dst >> 16) & 0xFFu;
-  unsigned int dg = (dst >> 8) & 0xFFu;
-  unsigned int db = dst & 0xFFu;
-  unsigned int rr = (r * a + dr * inv) / 255u;
-  unsigned int rg = (g * a + dg * inv) / 255u;
-  unsigned int rb = (b * a + db * inv) / 255u;
+  unsigned int inv = 256u - a;
+  unsigned int rr = (r * a + ((dst >> 16) & 0xFFu) * inv + 128u) >> 8;
+  unsigned int rg = (g * a + ((dst >> 8) & 0xFFu) * inv + 128u) >> 8;
+  unsigned int rb = (b * a + (dst & 0xFFu) * inv + 128u) >> 8;
   dst = (rr << 16) | (rg << 8) | rb;
 }
 
-inline void GlassySurface::sampleFrosted(int x, int y, unsigned char &r,
-                                         unsigned char &g,
-                                         unsigned char &b) const {
-  int gx = x >> 4;
-  int gy = y >> 4;
-  int gx1 = gx + 1 < gridW ? gx + 1 : gridW - 1;
-  int gy1 = gy + 1 < gridH ? gy + 1 : gridH - 1;
-  float fx = (x & 15) * (1.0f / 16.0f);
-  float fy = (y & 15) * (1.0f / 16.0f);
-  const ColorF &c00 = frostedGrid[size_t(gy * gridW + gx)];
-  const ColorF &c10 = frostedGrid[size_t(gy * gridW + gx1)];
-  const ColorF &c01 = frostedGrid[size_t(gy1 * gridW + gx)];
-  const ColorF &c11 = frostedGrid[size_t(gy1 * gridW + gx1)];
-  float w00 = (1.0f - fx) * (1.0f - fy);
-  float w10 = fx * (1.0f - fy);
-  float w01 = (1.0f - fx) * fy;
-  float w11 = fx * fy;
-  r = toByte(c00.r * w00 + c10.r * w10 + c01.r * w01 + c11.r * w11);
-  g = toByte(c00.g * w00 + c10.g * w10 + c01.g * w01 + c11.g * w11);
-  b = toByte(c00.b * w00 + c10.b * w10 + c01.b * w01 + c11.b * w11);
+void GlassySurface::bakeStaticLayout(
+    const std::vector<StaticPanelSpec> &panels) {
+  std::fill(bakedLayout.begin(), bakedLayout.end(), BakedPixel{0, 0, 0, 0, 0, 0});
+
+  for (const StaticPanelSpec &spec : panels) {
+    const Rect &rect = spec.rect;
+    const GlassStyle &style = spec.style;
+    float halfW = rect.w * 0.5f, halfH = rect.h * 0.5f;
+    float cx = rect.x + halfW, cy = rect.y + halfH;
+    float r = std::min(float(style.radius), std::min(halfW, halfH));
+    int spread = style.shadowSpread;
+
+    if (spread > 0) {
+      int minX = std::max(0, rect.x - spread);
+      int maxX = std::min(width - 1, rect.x + rect.w + spread);
+      int minY = std::max(0, rect.y - spread);
+      int maxY = std::min(height - 1, rect.y + rect.h + spread + style.shadowOffsetY);
+      float invSpread = 1.0f / float(spread);
+      for (int y = minY; y <= maxY; ++y) {
+        float psy = (y - style.shadowOffsetY) - cy;
+        float py = y - cy;
+        BakedPixel *row = &bakedLayout[size_t(y * width)];
+        for (int x = minX; x <= maxX; ++x) {
+          float px = x - cx;
+          if (roundedBoxSdf(px, py, halfW, halfH, r) <= 0.0f)
+            continue;
+          float sd = roundedBoxSdf(px, psy, halfW, halfH, r);
+          if (sd > 0.0f && sd < float(spread)) {
+            float fall = 1.0f - sd * invSpread;
+            unsigned char sa = toByte(fall * fall * 92.0f);
+            if (sa > row[x].shadowA)
+              row[x].shadowA = sa;
+          }
+        }
+      }
+    }
+
+    int gx0 = std::max(0, rect.x - 1);
+    int gx1 = std::min(width - 1, rect.x + rect.w + 1);
+    int gy0 = std::max(0, rect.y - 1);
+    int gy1 = std::min(height - 1, rect.y + rect.h + 1);
+    for (int y = gy0; y <= gy1; ++y) {
+      float py = y - cy;
+      float normY = float(y - rect.y) / float(std::max(1, rect.h));
+      BakedPixel *row = &bakedLayout[size_t(y * width)];
+      for (int x = gx0; x <= gx1; ++x) {
+        float sd = roundedBoxSdf(x - cx, py, halfW, halfH, r);
+        if (sd > 0.75f)
+          continue;
+        unsigned char cov = toByte(clampf(0.5f - sd, 0.0f, 1.0f) * 255.0f);
+        if (cov == 0)
+          continue;
+        unsigned char specA = 0;
+        if (sd > -1.25f) {
+          float edge = clampf(1.25f + sd, 0.0f, 1.0f);
+          float light = clampf(1.0f - normY * 0.85f, 0.0f, 1.0f);
+          float ba = style.borderBottomAlpha +
+                     (style.borderTopAlpha - style.borderBottomAlpha) * light;
+          specA = toByte(edge * ba);
+        }
+        unsigned char accM =
+            style.accentGlow ? toByte(20.0f * (1.0f - normY)) : 0;
+        row[x].glassCov = cov;
+        row[x].darkMix = style.darkAlpha;
+        row[x].frostMix = style.frostAlpha;
+        row[x].specA = specA;
+        row[x].accentMix = accM;
+      }
+    }
+  }
+
+  // Classify each 16x16 tile: 0 = pure ambient, 1 = solid interior glass, 2 = mixed/edge
+  for (int gy = 0; gy < gridH; ++gy) {
+    int yBase = gy << 4;
+    for (int gx = 0; gx < gridW; ++gx) {
+      int xBase = gx << 4;
+      bool allAmbient = true;
+      bool allSolidGlass = true;
+      for (int ly = 0; ly < 16; ++ly) {
+        const BakedPixel *mRow = &bakedLayout[size_t((yBase + ly) * width + xBase)];
+        for (int lx = 0; lx < 16; ++lx) {
+          const BakedPixel &m = mRow[lx];
+          if (m.glassCov != 0 || m.shadowA != 0)
+            allAmbient = false;
+          if (m.glassCov != 255 || m.specA != 0)
+            allSolidGlass = false;
+        }
+      }
+      blockFlags[size_t(gy * gridW + gx)] =
+          allAmbient ? 0 : (allSolidGlass ? 1 : 2);
+    }
+  }
+  lastBackdropTime = -10.0f;
 }
 
-void GlassySurface::renderAmbientBackground(const ThemeColors &theme,
-                                            float timeSec, float bassEnergy,
-                                            const Cover *cover,
-                                            Rect coverHint) {
-  // Layer 0: Dynamic 4-blob organic radial shader on 80x45 grid
+void GlassySurface::renderBackdropAndGlass(const ThemeColors &theme,
+                                           float timeSec, float bassEnergy,
+                                           const Cover *cover,
+                                           unsigned coverVersion,
+                                           Rect coverHint) {
+  float accDiff = std::fabs(theme.accent.r - lastBackdropAccent.r) +
+                  std::fabs(theme.accent.g - lastBackdropAccent.g) +
+                  std::fabs(theme.accent.b - lastBackdropAccent.b);
+  bool needRefresh = (lastBackdropTime < 0.0f) ||
+                     (coverVersion != lastBackdropVersion) ||
+                     (timeSec - lastBackdropTime >= 0.075f) ||
+                     (accDiff > 2.0f && (timeSec - lastBackdropTime >= 0.032f));
+
+  if (!needRefresh) {
+    std::memcpy(pixels.data(), backdropCache.data(),
+                pixels.size() * sizeof(unsigned int));
+    return;
+  }
+
+  lastBackdropTime = timeSec;
+  lastBackdropVersion = coverVersion;
+  lastBackdropAccent = theme.accent;
+
   float t = timeSec * 0.35f;
   float bx[4] = {0.22f + 0.14f * std::sin(t * 0.71f),
                  0.78f + 0.13f * std::cos(t * 0.57f + 1.1f),
@@ -236,10 +282,9 @@ void GlassySurface::renderAmbientBackground(const ThemeColors &theme,
                  0.30f + 0.16f * std::sin(t * 0.49f + 0.8f),
                  0.76f + 0.12f * std::cos(t * 0.53f + 1.7f),
                  0.72f + 0.14f * std::sin(t * 0.67f + 3.2f)};
-  float boost = 1.0f + clampf(bassEnergy, 0.0f, 1.0f) * 0.18f;
+  float boost = 1.0f + clampf(bassEnergy, 0.0f, 1.0f) * 0.16f;
   ColorF cols[4] = {theme.c0, theme.c1, theme.c2, theme.c3};
 
-  // Layer 1: Adaptive contrast overlay (darker when palette is bright)
   float avgLum =
       (theme.c0.r * 0.299f + theme.c0.g * 0.587f + theme.c0.b * 0.114f +
        theme.c1.r * 0.299f + theme.c1.g * 0.587f + theme.c1.b * 0.114f) /
@@ -266,7 +311,6 @@ void GlassySurface::renderAmbientBackground(const ThemeColors &theme,
       float g = (sg / wSum) * boost;
       float b = (sb / wSum) * boost;
 
-      // Subtle vignette + Layer 1 dark contrast tint
       float vx = nx - 0.5f, vy = ny - 0.5f;
       float vig = clampf(1.0f - (vx * vx + vy * vy) * 0.65f, 0.58f, 1.0f);
       float k = contrastScale * vig;
@@ -276,7 +320,6 @@ void GlassySurface::renderAmbientBackground(const ThemeColors &theme,
     }
   }
 
-  // Frosted grid: copy ambient + soft cover bleed + 2 passes of 3x3 Gaussian
   frostedGrid = ambientGrid;
   if (cover && !cover->pixels.empty() && coverHint.w > 0 && coverHint.h > 0) {
     int gx0 = std::max(0, (coverHint.x - 48) >> 4);
@@ -284,13 +327,13 @@ void GlassySurface::renderAmbientBackground(const ThemeColors &theme,
     int gx1 = std::min(gridW - 1, (coverHint.x + coverHint.w + 48) >> 4);
     int gy1 = std::min(gridH - 1, (coverHint.y + coverHint.h + 48) >> 4);
     for (int gy = gy0; gy <= gy1; ++gy) {
-      int sy = clampf(float((gy << 4) - coverHint.y) / float(coverHint.h), 0.0f,
-                      0.999f) *
-               Cover::size;
+      int sy = int(clampf(float((gy << 4) - coverHint.y) / float(coverHint.h),
+                          0.0f, 0.999f) *
+                   Cover::size);
       for (int gx = gx0; gx <= gx1; ++gx) {
-        int sx = clampf(float((gx << 4) - coverHint.x) / float(coverHint.w),
-                        0.0f, 0.999f) *
-                 Cover::size;
+        int sx = int(clampf(float((gx << 4) - coverHint.x) / float(coverHint.w),
+                            0.0f, 0.999f) *
+                     Cover::size);
         const Pixel &cp = cover->pixels[size_t(sy * Cover::size + sx)];
         ColorF &fg = frostedGrid[size_t(gy * gridW + gx)];
         fg.r = fg.r * 0.78f + cp[0] * 0.14f;
@@ -331,137 +374,180 @@ void GlassySurface::renderAmbientBackground(const ThemeColors &theme,
     frostedGrid.swap(blurScratch);
   }
 
-  // Fast 16x16 fixed-point bilinear upscale of ambientGrid to 1280x720 + dither
-  static const int bayer[2][2] = {{-1, 1}, {1, 0}};
+  Pixel acc = toPixel(theme.accent);
+  unsigned int accR = acc[0], accG = acc[1], accB = acc[2];
+  unsigned int edgeAccR = 185u + ((accR * 69u) >> 8);
+  unsigned int edgeAccG = 185u + ((accG * 69u) >> 8);
+  unsigned int edgeAccB = 185u + ((accB * 69u) >> 8);
+
+  // Single fused 16x16 pass into backdropCache (tiles classified at startup)
   for (int gy = 0; gy < gridH; ++gy) {
     int gy1 = gy + 1 < gridH ? gy + 1 : gridH - 1;
     int yBase = gy << 4;
     for (int gx = 0; gx < gridW; ++gx) {
       int gx1 = gx + 1 < gridW ? gx + 1 : gridW - 1;
       int xBase = gx << 4;
-      const ColorF &a = ambientGrid[size_t(gy * gridW + gx)];
-      const ColorF &b = ambientGrid[size_t(gy * gridW + gx1)];
-      const ColorF &c = ambientGrid[size_t(gy1 * gridW + gx)];
-      const ColorF &d = ambientGrid[size_t(gy1 * gridW + gx1)];
-      int ar = int(a.r * 16.0f), ag = int(a.g * 16.0f), ab = int(a.b * 16.0f);
-      int br = int(b.r * 16.0f), bg = int(b.g * 16.0f), bb = int(b.b * 16.0f);
-      int cr = int(c.r * 16.0f), cg = int(c.g * 16.0f), cb = int(c.b * 16.0f);
-      int dr = int(d.r * 16.0f), dg = int(d.g * 16.0f), db = int(d.b * 16.0f);
+      unsigned char flag = blockFlags[size_t(gy * gridW + gx)];
 
-      for (int ly = 0; ly < 16; ++ly) {
-        int iy = 16 - ly;
-        int lr0 = (ar * iy + cr * ly) >> 4;
-        int lg0 = (ag * iy + cg * ly) >> 4;
-        int lb0 = (ab * iy + cb * ly) >> 4;
-        int lr1 = (br * iy + dr * ly) >> 4;
-        int lg1 = (bg * iy + dg * ly) >> 4;
-        int lb1 = (bb * iy + db * ly) >> 4;
-        unsigned int *row = &pixels[size_t((yBase + ly) * width + xBase)];
-        const int *dRow = bayer[ly & 1];
-        for (int lx = 0; lx < 16; ++lx) {
-          int ix = 16 - lx;
-          int dit = dRow[lx & 1];
-          int r = ((lr0 * ix + lr1 * lx) >> 8) + dit;
-          int g = ((lg0 * ix + lg1 * lx) >> 8) + dit;
-          int bl = ((lb0 * ix + lb1 * lx) >> 8) + dit;
-          if (r < 0) r = 0; else if (r > 255) r = 255;
-          if (g < 0) g = 0; else if (g > 255) g = 255;
-          if (bl < 0) bl = 0; else if (bl > 255) bl = 255;
-          row[lx] = (unsigned(r) << 16) | (unsigned(g) << 8) | unsigned(bl);
+      if (flag == 0) {
+        // Pure ambient tile: no glass or shadow math needed
+        const ColorF &a = ambientGrid[size_t(gy * gridW + gx)];
+        const ColorF &b = ambientGrid[size_t(gy * gridW + gx1)];
+        const ColorF &c = ambientGrid[size_t(gy1 * gridW + gx)];
+        const ColorF &d = ambientGrid[size_t(gy1 * gridW + gx1)];
+        int ar = int(a.r * 16.0f), ag = int(a.g * 16.0f), ab = int(a.b * 16.0f);
+        int br = int(b.r * 16.0f), bg = int(b.g * 16.0f), bb = int(b.b * 16.0f);
+        int cr = int(c.r * 16.0f), cg = int(c.g * 16.0f), cb = int(c.b * 16.0f);
+        int dr = int(d.r * 16.0f), dg = int(d.g * 16.0f), db = int(d.b * 16.0f);
+        for (int ly = 0; ly < 16; ++ly) {
+          int iy = 16 - ly;
+          int lr0 = (ar * iy + cr * ly) >> 4, lr1 = (br * iy + dr * ly) >> 4;
+          int lg0 = (ag * iy + cg * ly) >> 4, lg1 = (bg * iy + dg * ly) >> 4;
+          int lb0 = (ab * iy + cb * ly) >> 4, lb1 = (bb * iy + db * ly) >> 4;
+          unsigned int *row = &backdropCache[size_t((yBase + ly) * width + xBase)];
+          for (int lx = 0; lx < 16; ++lx) {
+            int ix = 16 - lx;
+            unsigned int r = (unsigned int)((lr0 * ix + lr1 * lx) >> 8);
+            unsigned int g = (unsigned int)((lg0 * ix + lg1 * lx) >> 8);
+            unsigned int bl = (unsigned int)((lb0 * ix + lb1 * lx) >> 8);
+            row[lx] = (r << 16) | (g << 8) | bl;
+          }
+        }
+      } else if (flag == 1) {
+        // Solid opaque glass interior tile: skip ambient & border completely!
+        const ColorF &fa = frostedGrid[size_t(gy * gridW + gx)];
+        const ColorF &fb = frostedGrid[size_t(gy * gridW + gx1)];
+        const ColorF &fc = frostedGrid[size_t(gy1 * gridW + gx)];
+        const ColorF &fd = frostedGrid[size_t(gy1 * gridW + gx1)];
+        int far_ = int(fa.r * 16.0f), fag = int(fa.g * 16.0f), fab = int(fa.b * 16.0f);
+        int fbr = int(fb.r * 16.0f), fbg = int(fb.g * 16.0f), fbb = int(fb.b * 16.0f);
+        int fcr = int(fc.r * 16.0f), fcg = int(fc.g * 16.0f), fcb = int(fc.b * 16.0f);
+        int fdr = int(fd.r * 16.0f), fdg = int(fd.g * 16.0f), fdb = int(fd.b * 16.0f);
+        for (int ly = 0; ly < 16; ++ly) {
+          int iy = 16 - ly;
+          int fr0 = (far_ * iy + fcr * ly) >> 4, fr1 = (fbr * iy + fdr * ly) >> 4;
+          int fg0 = (fag * iy + fcg * ly) >> 4, fg1 = (fbg * iy + fdg * ly) >> 4;
+          int fb0 = (fab * iy + fcb * ly) >> 4, fb1 = (fbb * iy + fdb * ly) >> 4;
+          const BakedPixel &mRow0 = bakedLayout[size_t((yBase + ly) * width + xBase)];
+          unsigned int dA = mRow0.darkMix, dInv = 256u - dA;
+          unsigned int fA = mRow0.frostMix, fInv = 256u - fA;
+          unsigned int aM = mRow0.accentMix, aInv = 256u - aM;
+          unsigned int *row = &backdropCache[size_t((yBase + ly) * width + xBase)];
+          for (int lx = 0; lx < 16; ++lx) {
+            int ix = 16 - lx;
+            unsigned int r = (((unsigned int)((fr0 * ix + fr1 * lx) >> 8)) * dInv + 14u * dA) >> 8;
+            unsigned int g = (((unsigned int)((fg0 * ix + fg1 * lx) >> 8)) * dInv + 17u * dA) >> 8;
+            unsigned int b = (((unsigned int)((fb0 * ix + fb1 * lx) >> 8)) * dInv + 25u * dA) >> 8;
+            r = (r * fInv + 255u * fA) >> 8;
+            g = (g * fInv + 255u * fA) >> 8;
+            b = (b * fInv + 255u * fA) >> 8;
+            if (aM) {
+              r = (r * aInv + accR * aM) >> 8;
+              g = (g * aInv + accG * aM) >> 8;
+              b = (b * aInv + accB * aM) >> 8;
+            }
+            row[lx] = (r << 16) | (g << 8) | b;
+          }
+        }
+      } else {
+        // Mixed border / shadow / specular tile
+        const ColorF &a = ambientGrid[size_t(gy * gridW + gx)];
+        const ColorF &b = ambientGrid[size_t(gy * gridW + gx1)];
+        const ColorF &c = ambientGrid[size_t(gy1 * gridW + gx)];
+        const ColorF &d = ambientGrid[size_t(gy1 * gridW + gx1)];
+        int ar = int(a.r * 16.0f), ag = int(a.g * 16.0f), ab = int(a.b * 16.0f);
+        int br = int(b.r * 16.0f), bg = int(b.g * 16.0f), bb = int(b.b * 16.0f);
+        int cr = int(c.r * 16.0f), cg = int(c.g * 16.0f), cb = int(c.b * 16.0f);
+        int dr = int(d.r * 16.0f), dg = int(d.g * 16.0f), db = int(d.b * 16.0f);
+
+        const ColorF &fa = frostedGrid[size_t(gy * gridW + gx)];
+        const ColorF &fb = frostedGrid[size_t(gy * gridW + gx1)];
+        const ColorF &fc = frostedGrid[size_t(gy1 * gridW + gx)];
+        const ColorF &fd = frostedGrid[size_t(gy1 * gridW + gx1)];
+        int far_ = int(fa.r * 16.0f), fag = int(fa.g * 16.0f), fab = int(fa.b * 16.0f);
+        int fbr = int(fb.r * 16.0f), fbg = int(fb.g * 16.0f), fbb = int(fb.b * 16.0f);
+        int fcr = int(fc.r * 16.0f), fcg = int(fc.g * 16.0f), fcb = int(fc.b * 16.0f);
+        int fdr = int(fd.r * 16.0f), fdg = int(fd.g * 16.0f), fdb = int(fd.b * 16.0f);
+
+        for (int ly = 0; ly < 16; ++ly) {
+          int y = yBase + ly;
+          int iy = 16 - ly;
+          int lr0 = (ar * iy + cr * ly) >> 4, lr1 = (br * iy + dr * ly) >> 4;
+          int lg0 = (ag * iy + cg * ly) >> 4, lg1 = (bg * iy + dg * ly) >> 4;
+          int lb0 = (ab * iy + cb * ly) >> 4, lb1 = (bb * iy + db * ly) >> 4;
+          int fr0 = (far_ * iy + fcr * ly) >> 4, fr1 = (fbr * iy + fdr * ly) >> 4;
+          int fg0 = (fag * iy + fcg * ly) >> 4, fg1 = (fbg * iy + fdg * ly) >> 4;
+          int fb0 = (fab * iy + fcb * ly) >> 4, fb1 = (fbb * iy + fdb * ly) >> 4;
+          const BakedPixel *mRow = &bakedLayout[size_t(y * width + xBase)];
+          unsigned int *pRow = &backdropCache[size_t(y * width + xBase)];
+          for (int lx = 0; lx < 16; ++lx) {
+            int ix = 16 - lx;
+            const BakedPixel &m = mRow[lx];
+            if (m.glassCov == 0) {
+              unsigned int r = (unsigned int)((lr0 * ix + lr1 * lx) >> 8);
+              unsigned int g = (unsigned int)((lg0 * ix + lg1 * lx) >> 8);
+              unsigned int bl = (unsigned int)((lb0 * ix + lb1 * lx) >> 8);
+              if (m.shadowA != 0) {
+                unsigned int sa = m.shadowA, inv = 256u - sa;
+                r = (4u * sa + r * inv) >> 8;
+                g = (6u * sa + g * inv) >> 8;
+                bl = (12u * sa + bl * inv) >> 8;
+              }
+              pRow[lx] = (r << 16) | (g << 8) | bl;
+              continue;
+            }
+            unsigned int dA = m.darkMix, dInv = 256u - dA;
+            unsigned int r = (((unsigned int)((fr0 * ix + fr1 * lx) >> 8)) * dInv + 14u * dA) >> 8;
+            unsigned int g = (((unsigned int)((fg0 * ix + fg1 * lx) >> 8)) * dInv + 17u * dA) >> 8;
+            unsigned int bl = (((unsigned int)((fb0 * ix + fb1 * lx) >> 8)) * dInv + 25u * dA) >> 8;
+            unsigned int fA = m.frostMix, fInv = 256u - fA;
+            r = (r * fInv + 255u * fA) >> 8;
+            g = (g * fInv + 255u * fA) >> 8;
+            bl = (bl * fInv + 255u * fA) >> 8;
+            if (m.accentMix) {
+              unsigned int aM = m.accentMix, aInv = 256u - aM;
+              r = (r * aInv + accR * aM) >> 8;
+              g = (g * aInv + accG * aM) >> 8;
+              bl = (bl * aInv + accB * aM) >> 8;
+            }
+            if (m.specA) {
+              unsigned int sA = m.specA, sInv = 256u - sA;
+              unsigned int er = m.accentMix ? edgeAccR : 255u;
+              unsigned int eg = m.accentMix ? edgeAccG : 255u;
+              unsigned int eb = m.accentMix ? edgeAccB : 255u;
+              r = (r * sInv + er * sA) >> 8;
+              g = (g * sInv + eg * sA) >> 8;
+              bl = (bl * sInv + eb * sA) >> 8;
+            }
+            if (m.glassCov < 255) {
+              unsigned int cov = m.glassCov, inv = 256u - cov;
+              unsigned int bgR = (unsigned int)((lr0 * ix + lr1 * lx) >> 8);
+              unsigned int bgG = (unsigned int)((lg0 * ix + lg1 * lx) >> 8);
+              unsigned int bgB = (unsigned int)((lb0 * ix + lb1 * lx) >> 8);
+              r = (r * cov + bgR * inv) >> 8;
+              g = (g * cov + bgG * inv) >> 8;
+              bl = (bl * cov + bgB * inv) >> 8;
+            }
+            pRow[lx] = (r << 16) | (g << 8) | bl;
+          }
         }
       }
     }
   }
+
+  std::memcpy(pixels.data(), backdropCache.data(),
+              pixels.size() * sizeof(unsigned int));
 }
 
 void GlassySurface::drawGlassPanel(Rect rect, const GlassStyle &style,
                                    const ThemeColors &theme) {
-  float halfW = rect.w * 0.5f;
-  float halfH = rect.h * 0.5f;
-  float cx = rect.x + halfW;
-  float cy = rect.y + halfH;
-  float r = std::min(float(style.radius), std::min(halfW, halfH));
-
-  int spread = style.shadowSpread;
-  int minX = std::max(0, rect.x - spread);
-  int maxX = std::min(width - 1, rect.x + rect.w + spread);
-  int minY = std::max(0, rect.y - spread);
-  int maxY = std::min(height - 1, rect.y + rect.h + spread + style.shadowOffsetY);
-
-  // Soft outer drop shadow (offsetY + smooth quadratic falloff)
-  if (spread > 0) {
-    float invSpread = 1.0f / float(spread);
-    for (int y = minY; y <= maxY; ++y) {
-      float psy = (y - style.shadowOffsetY) - cy;
-      float py = y - cy;
-      for (int x = minX; x <= maxX; ++x) {
-        float px = x - cx;
-        if (roundedBoxSdf(px, py, halfW, halfH, r) <= 0.0f)
-          continue;
-        float sd = roundedBoxSdf(px, psy, halfW, halfH, r);
-        if (sd > 0.0f && sd < float(spread)) {
-          float fall = 1.0f - sd * invSpread;
-          unsigned char sa = toByte(fall * fall * 92.0f);
-          blendPixel(x, y, 4, 6, 12, sa);
-        }
-      }
-    }
-  }
-
-  // Frosted glass body + 1px directional specular border
-  int gx0 = std::max(0, rect.x - 1);
-  int gx1 = std::min(width - 1, rect.x + rect.w + 1);
-  int gy0 = std::max(0, rect.y - 1);
-  int gy1 = std::min(height - 1, rect.y + rect.h + 1);
-  float darkF = style.darkAlpha / 255.0f;
-  float frostF = style.frostAlpha / 255.0f;
+  drawRoundedFill(rect, style.radius, 16, 20, 30, style.darkAlpha);
   Pixel acc = toPixel(theme.accent);
-
-  for (int y = gy0; y <= gy1; ++y) {
-    float py = y - cy;
-    float normY = float(y - rect.y) / float(std::max(1, rect.h));
-    for (int x = gx0; x <= gx1; ++x) {
-      float px = x - cx;
-      float sd = roundedBoxSdf(px, py, halfW, halfH, r);
-      if (sd > 0.75f)
-        continue;
-      float cov = clampf(0.5f - sd, 0.0f, 1.0f);
-      unsigned char fr, fg, fb;
-      sampleFrosted(x, y, fr, fg, fb);
-
-      // Frosted backdrop tinted with dark glass + white frost
-      float br = fr * (1.0f - darkF) + 14.0f * darkF;
-      float bg = fg * (1.0f - darkF) + 17.0f * darkF;
-      float bb = fb * (1.0f - darkF) + 25.0f * darkF;
-      br = br * (1.0f - frostF) + 255.0f * frostF;
-      bg = bg * (1.0f - frostF) + 255.0f * frostF;
-      bb = bb * (1.0f - frostF) + 255.0f * frostF;
-
-      if (style.accentGlow) {
-        float gFactor = 0.08f * (1.0f - normY);
-        br = br * (1.0f - gFactor) + acc.at(0) * gFactor;
-        bg = bg * (1.0f - gFactor) + acc.at(1) * gFactor;
-        bb = bb * (1.0f - gFactor) + acc.at(2) * gFactor;
-      }
-
-      // 1px directional specular edge highlight (brighter top/left)
-      if (sd > -1.25f) {
-        float edge = clampf(1.25f + sd, 0.0f, 1.0f);
-        float light = clampf(1.0f - normY * 0.85f, 0.0f, 1.0f);
-        float ba = (style.borderBottomAlpha +
-                    (style.borderTopAlpha - style.borderBottomAlpha) * light) /
-                   255.0f;
-        float k = edge * ba;
-        float er = style.accentGlow ? (185.0f + acc.at(0) * 0.27f) : 255.0f;
-        float eg = style.accentGlow ? (185.0f + acc.at(1) * 0.27f) : 255.0f;
-        float eb = style.accentGlow ? (185.0f + acc.at(2) * 0.27f) : 255.0f;
-        br = br * (1.0f - k) + er * k;
-        bg = bg * (1.0f - k) + eg * k;
-        bb = bb * (1.0f - k) + eb * k;
-      }
-      blendPixel(x, y, toByte(br), toByte(bg), toByte(bb), toByte(cov * 255.0f));
-    }
-  }
+  if (style.accentGlow)
+    drawRoundedBorder(rect, style.radius, acc[0], acc[1], acc[2],
+                      style.borderTopAlpha);
+  else
+    drawRoundedBorder(rect, style.radius, 255, 255, 255, style.borderTopAlpha);
 }
 
 void GlassySurface::drawRoundedFill(Rect rect, int radius, unsigned char r,
@@ -469,19 +555,65 @@ void GlassySurface::drawRoundedFill(Rect rect, int radius, unsigned char r,
                                     unsigned char alpha) {
   if (rect.w <= 0 || rect.h <= 0 || alpha == 0)
     return;
+  int rad = std::min(radius, std::min(rect.w / 2, rect.h / 2));
+  int x0 = std::max(0, rect.x), x1 = std::min(width - 1, rect.x + rect.w - 1);
+  int y0 = std::max(0, rect.y), y1 = std::min(height - 1, rect.y + rect.h - 1);
+  int innerTop = rect.y + rad;
+  int innerBot = rect.y + rect.h - 1 - rad;
+
+  // Fast flat interior rows without SDF sqrt!
+  unsigned int a = alpha, inv = 256u - a;
+  unsigned int ra = r * a + 128u, ga = g * a + 128u, ba = b * a + 128u;
   float halfW = rect.w * 0.5f, halfH = rect.h * 0.5f;
   float cx = rect.x + halfW, cy = rect.y + halfH;
-  float rad = std::min(float(radius), std::min(halfW, halfH));
-  int x0 = std::max(0, rect.x - 1), x1 = std::min(width - 1, rect.x + rect.w + 1);
-  int y0 = std::max(0, rect.y - 1), y1 = std::min(height - 1, rect.y + rect.h + 1);
+
   for (int y = y0; y <= y1; ++y) {
-    float py = y - cy;
-    for (int x = x0; x <= x1; ++x) {
-      float sd = roundedBoxSdf(x - cx, py, halfW, halfH, rad);
-      if (sd >= 0.75f)
-        continue;
-      float cov = clampf(0.5f - sd, 0.0f, 1.0f);
-      blendPixel(x, y, r, g, b, toByte(cov * alpha));
+    unsigned int *row = &pixels[size_t(y * width)];
+    if (y >= innerTop && y <= innerBot) {
+      if (alpha == 255) {
+        unsigned int packed = (unsigned(r) << 16) | (unsigned(g) << 8) | b;
+        for (int x = x0; x <= x1; ++x)
+          row[x] = packed;
+      } else {
+        for (int x = x0; x <= x1; ++x) {
+          unsigned int dst = row[x];
+          unsigned int rr = (ra + ((dst >> 16) & 0xFFu) * inv) >> 8;
+          unsigned int rg = (ga + ((dst >> 8) & 0xFFu) * inv) >> 8;
+          unsigned int rb = (ba + (dst & 0xFFu) * inv) >> 8;
+          row[x] = (rr << 16) | (rg << 8) | rb;
+        }
+      }
+    } else {
+      int midL = std::max(x0, rect.x + rad);
+      int midR = std::min(x1, rect.x + rect.w - 1 - rad);
+      float py = y - cy;
+      for (int x = x0; x < midL; ++x) {
+        float sd = roundedBoxSdf(x - cx, py, halfW, halfH, float(rad));
+        if (sd >= 0.75f)
+          continue;
+        float cov = clampf(0.5f - sd, 0.0f, 1.0f);
+        blendPixel(x, y, r, g, b, toByte(cov * alpha));
+      }
+      if (alpha == 255) {
+        unsigned int packed = (unsigned(r) << 16) | (unsigned(g) << 8) | b;
+        for (int x = midL; x <= midR; ++x)
+          row[x] = packed;
+      } else {
+        for (int x = midL; x <= midR; ++x) {
+          unsigned int dst = row[x];
+          unsigned int rr = (ra + ((dst >> 16) & 0xFFu) * inv) >> 8;
+          unsigned int rg = (ga + ((dst >> 8) & 0xFFu) * inv) >> 8;
+          unsigned int rb = (ba + (dst & 0xFFu) * inv) >> 8;
+          row[x] = (rr << 16) | (rg << 8) | rb;
+        }
+      }
+      for (int x = std::max(midR + 1, midL); x <= x1; ++x) {
+        float sd = roundedBoxSdf(x - cx, py, halfW, halfH, float(rad));
+        if (sd >= 0.75f)
+          continue;
+        float cov = clampf(0.5f - sd, 0.0f, 1.0f);
+        blendPixel(x, y, r, g, b, toByte(cov * alpha));
+      }
     }
   }
 }
@@ -491,21 +623,49 @@ void GlassySurface::drawRoundedBorder(Rect rect, int radius, unsigned char r,
                                       unsigned char alpha) {
   if (rect.w <= 0 || rect.h <= 0 || alpha == 0)
     return;
+  int rad = std::min(radius, std::min(rect.w / 2, rect.h / 2));
+  int x0 = std::max(0, rect.x), x1 = std::min(width - 1, rect.x + rect.w - 1);
+  int y0 = std::max(0, rect.y), y1 = std::min(height - 1, rect.y + rect.h - 1);
+
+  // Straight top & bottom edges
+  for (int x = std::max(x0, rect.x + rad);
+       x <= std::min(x1, rect.x + rect.w - 1 - rad); ++x) {
+    blendPixel(x, rect.y, r, g, b, alpha);
+    blendPixel(x, rect.y + rect.h - 1, r, g, b, alpha);
+  }
+  // Straight left & right edges
+  for (int y = std::max(y0, rect.y + rad);
+       y <= std::min(y1, rect.y + rect.h - 1 - rad); ++y) {
+    blendPixel(rect.x, y, r, g, b, alpha);
+    blendPixel(rect.x + rect.w - 1, y, r, g, b, alpha);
+  }
+  // Only evaluate SDF in the 4 tiny corner boxes!
   float halfW = rect.w * 0.5f, halfH = rect.h * 0.5f;
   float cx = rect.x + halfW, cy = rect.y + halfH;
-  float rad = std::min(float(radius), std::min(halfW, halfH));
-  int x0 = std::max(0, rect.x - 1), x1 = std::min(width - 1, rect.x + rect.w + 1);
-  int y0 = std::max(0, rect.y - 1), y1 = std::min(height - 1, rect.y + rect.h + 1);
-  for (int y = y0; y <= y1; ++y) {
-    float py = y - cy;
-    for (int x = x0; x <= x1; ++x) {
-      float sd = roundedBoxSdf(x - cx, py, halfW, halfH, rad);
-      if (sd > 0.75f || sd < -1.25f)
-        continue;
-      float ring = 1.0f - std::fabs(sd + 0.25f);
-      if (ring <= 0.0f)
-        continue;
-      blendPixel(x, y, r, g, b, toByte(ring * alpha));
+  int corners[4][4] = {
+      {rect.x - 1, rect.y - 1, rect.x + rad, rect.y + rad},
+      {rect.x + rect.w - rad - 1, rect.y - 1, rect.x + rect.w, rect.y + rad},
+      {rect.x - 1, rect.y + rect.h - rad - 1, rect.x + rad, rect.y + rect.h},
+      {rect.x + rect.w - rad - 1, rect.y + rect.h - rad - 1, rect.x + rect.w,
+       rect.y + rect.h}};
+  for (int c = 0; c < 4; ++c) {
+    int cx0 = std::max(0, corners[c][0]);
+    int cy0 = std::max(0, corners[c][1]);
+    int cx1 = std::min(width - 1, corners[c][2]);
+    int cy1 = std::min(height - 1, corners[c][3]);
+    for (int y = cy0; y <= cy1; ++y) {
+      float py = y - cy;
+      for (int x = cx0; x <= cx1; ++x) {
+        if ((x >= rect.x + rad && x <= rect.x + rect.w - 1 - rad) ||
+            (y >= rect.y + rad && y <= rect.y + rect.h - 1 - rad))
+          continue;
+        float sd = roundedBoxSdf(x - cx, py, halfW, halfH, float(rad));
+        if (sd > 0.75f || sd < -1.25f)
+          continue;
+        float ring = 1.0f - std::fabs(sd + 0.25f);
+        if (ring > 0.0f)
+          blendPixel(x, y, r, g, b, toByte(ring * alpha));
+      }
     }
   }
 }
@@ -519,23 +679,43 @@ void GlassySurface::drawSoftCircle(float cx, float cy, float radius,
   int x1 = std::min(width - 1, (int)std::ceil(cx + radius + 1.0f));
   int y0 = std::max(0, (int)std::floor(cy - radius - 1.0f));
   int y1 = std::min(height - 1, (int)std::ceil(cy + radius + 1.0f));
+  float outer2 = (radius + 0.5f) * (radius + 0.5f);
+  float inner = std::max(0.0f, radius - 0.5f);
+  float inner2 = inner * inner;
+  unsigned int packed = (unsigned(r) << 16) | (unsigned(g) << 8) | b;
+  unsigned int a = alpha, inv = 256u - a;
+  unsigned int ra = r * a + 128u, ga = g * a + 128u, ba = b * a + 128u;
   for (int y = y0; y <= y1; ++y) {
     float dy = y - cy;
+    float dy2 = dy * dy;
+    unsigned int *row = &pixels[size_t(y * width)];
     for (int x = x0; x <= x1; ++x) {
       float dx = x - cx;
-      float dist = std::sqrt(dx * dx + dy * dy);
-      float cov = clampf(radius + 0.5f - dist, 0.0f, 1.0f);
-      if (cov > 0.0f)
+      float d2 = dx * dx + dy2;
+      if (d2 >= outer2)
+        continue;
+      if (d2 <= inner2) {
+        if (alpha == 255) {
+          row[x] = packed;
+        } else {
+          unsigned int dst = row[x];
+          unsigned int rr = (ra + ((dst >> 16) & 0xFFu) * inv) >> 8;
+          unsigned int rg = (ga + ((dst >> 8) & 0xFFu) * inv) >> 8;
+          unsigned int rb = (ba + (dst & 0xFFu) * inv) >> 8;
+          row[x] = (rr << 16) | (rg << 8) | rb;
+        }
+      } else {
+        float cov = clampf(radius + 0.5f - std::sqrt(d2), 0.0f, 1.0f);
         blendPixel(x, y, r, g, b, toByte(cov * alpha));
+      }
     }
   }
 }
 
-void GlassySurface::drawRoundedImage(const std::vector<Pixel> &img, int imgSide,
-                                     Point center, double scale, int radius,
-                                     bool withShadow) {
-  if (img.empty() || imgSide <= 0)
-    return;
+void GlassySurface::rebuildSprite(CachedSprite &sprite,
+                                  const std::vector<Pixel> &img, int imgSide,
+                                  unsigned version, Point center, double scale,
+                                  int radius, bool withShadow) {
   // Use 3x3 fixedPointScaling homogeneous matrix from primitivas.h!
   Matrix3 scaleM = fixedPointScaling(center.x, center.y, scale, scale);
   double halfSrc = imgSide * 0.5;
@@ -547,67 +727,128 @@ void GlassySurface::drawRoundedImage(const std::vector<Pixel> &img, int imgSide,
   float fcx = tl.x + halfW, fcy = tl.y + halfH;
   float rad = std::min(float(radius), std::min(halfW, halfH));
 
-  if (withShadow) {
-    int spread = 22, offY = 12;
-    int sx0 = std::max(0, tl.x - spread);
-    int sx1 = std::min(width - 1, br.x + spread);
-    int sy0 = std::max(0, tl.y - spread);
-    int sy1 = std::min(height - 1, br.y + spread + offY);
-    for (int y = sy0; y <= sy1; ++y) {
-      float psy = (y - offY) - fcy;
-      float py = y - fcy;
-      for (int x = sx0; x <= sx1; ++x) {
-        float px = x - fcx;
-        if (roundedBoxSdf(px, py, halfW, halfH, rad) <= 0.0f)
-          continue;
-        float sd = roundedBoxSdf(px, psy, halfW, halfH, rad);
-        if (sd > 0.0f && sd < float(spread)) {
-          float fall = 1.0f - sd / float(spread);
-          blendPixel(x, y, 2, 4, 10, toByte(fall * fall * 135.0f));
-        }
-      }
-    }
-  }
+  int spread = withShadow ? 22 : 1;
+  int offY = withShadow ? 12 : 0;
+  int bx0 = std::max(0, tl.x - spread);
+  int by0 = std::max(0, tl.y - spread);
+  int bx1 = std::min(width - 1, br.x + spread);
+  int by1 = std::min(height - 1, br.y + spread + offY);
+  int bw = bx1 - bx0 + 1;
+  int bh = by1 - by0 + 1;
 
-  int x0 = std::max(0, tl.x - 1), x1 = std::min(width - 1, br.x + 1);
-  int y0 = std::max(0, tl.y - 1), y1 = std::min(height - 1, br.y + 1);
-  for (int y = y0; y <= y1; ++y) {
+  sprite.version = version;
+  sprite.scale = scale;
+  sprite.bounds = {bx0, by0, bw, bh};
+  sprite.rgb.assign(size_t(bw * bh), 0x02040Au);
+  sprite.alpha.assign(size_t(bw * bh), 0);
+
+  for (int y = by0; y <= by1; ++y) {
+    int sy = y - by0;
+    float py = y - fcy;
+    float psy = (y - offY) - fcy;
     float fy = (float(y - tl.y) + 0.5f) * float(imgSide) / float(h) - 0.5f;
     fy = clampf(fy, 0.0f, float(imgSide - 1));
     int iy0 = int(fy);
     int iy1 = std::min(imgSide - 1, iy0 + 1);
     float wy = fy - iy0;
-    for (int x = x0; x <= x1; ++x) {
-      float sd = roundedBoxSdf(x - fcx, y - fcy, halfW, halfH, rad);
-      if (sd > 0.75f)
-        continue;
-      float cov = clampf(0.5f - sd, 0.0f, 1.0f);
-      float fx = (float(x - tl.x) + 0.5f) * float(imgSide) / float(w) - 0.5f;
-      fx = clampf(fx, 0.0f, float(imgSide - 1));
-      int ix0 = int(fx);
-      int ix1 = std::min(imgSide - 1, ix0 + 1);
-      float wx = fx - ix0;
-      const Pixel &p00 = img[size_t(iy0 * imgSide + ix0)];
-      const Pixel &p10 = img[size_t(iy0 * imgSide + ix1)];
-      const Pixel &p01 = img[size_t(iy1 * imgSide + ix0)];
-      const Pixel &p11 = img[size_t(iy1 * imgSide + ix1)];
-      float r = (1 - wx) * (1 - wy) * p00[0] + wx * (1 - wy) * p10[0] +
-                (1 - wx) * wy * p01[0] + wx * wy * p11[0];
-      float g = (1 - wx) * (1 - wy) * p00[1] + wx * (1 - wy) * p10[1] +
-                (1 - wx) * wy * p01[1] + wx * wy * p11[1];
-      float b = (1 - wx) * (1 - wy) * p00[2] + wx * (1 - wy) * p10[2] +
-                (1 - wx) * wy * p01[2] + wx * wy * p11[2];
 
-      // Subtle 1px pure white image outline (make-interfaces-feel-better §11)
-      if (sd > -1.15f) {
-        float edge = clampf(1.15f + sd, 0.0f, 1.0f) * 0.14f;
-        r = r * (1.0f - edge) + 255.0f * edge;
-        g = g * (1.0f - edge) + 255.0f * edge;
-        b = b * (1.0f - edge) + 255.0f * edge;
+    for (int x = bx0; x <= bx1; ++x) {
+      int sx = x - bx0;
+      float px = x - fcx;
+      float sd = roundedBoxSdf(px, py, halfW, halfH, rad);
+      size_t idx = size_t(sy * bw + sx);
+      if (sd <= 0.75f) {
+        float cov = clampf(0.5f - sd, 0.0f, 1.0f);
+        float fx = (float(x - tl.x) + 0.5f) * float(imgSide) / float(w) - 0.5f;
+        fx = clampf(fx, 0.0f, float(imgSide - 1));
+        int ix0 = int(fx);
+        int ix1 = std::min(imgSide - 1, ix0 + 1);
+        float wx = fx - ix0;
+        const Pixel &p00 = img[size_t(iy0 * imgSide + ix0)];
+        const Pixel &p10 = img[size_t(iy0 * imgSide + ix1)];
+        const Pixel &p01 = img[size_t(iy1 * imgSide + ix0)];
+        const Pixel &p11 = img[size_t(iy1 * imgSide + ix1)];
+        float r = (1 - wx) * (1 - wy) * p00[0] + wx * (1 - wy) * p10[0] +
+                  (1 - wx) * wy * p01[0] + wx * wy * p11[0];
+        float g = (1 - wx) * (1 - wy) * p00[1] + wx * (1 - wy) * p10[1] +
+                  (1 - wx) * wy * p01[1] + wx * wy * p11[1];
+        float b = (1 - wx) * (1 - wy) * p00[2] + wx * (1 - wy) * p10[2] +
+                  (1 - wx) * wy * p01[2] + wx * wy * p11[2];
+        if (sd > -1.15f) {
+          float edge = clampf(1.15f + sd, 0.0f, 1.0f) * 0.14f;
+          r = r * (1.0f - edge) + 255.0f * edge;
+          g = g * (1.0f - edge) + 255.0f * edge;
+          b = b * (1.0f - edge) + 255.0f * edge;
+        }
+        sprite.rgb[idx] = (unsigned(toByte(r)) << 16) |
+                          (unsigned(toByte(g)) << 8) | unsigned(toByte(b));
+        sprite.alpha[idx] = toByte(cov * 255.0f);
+      } else if (withShadow) {
+        float ssd = roundedBoxSdf(px, psy, halfW, halfH, rad);
+        if (ssd > 0.0f && ssd < float(spread)) {
+          float fall = 1.0f - ssd / float(spread);
+          sprite.rgb[idx] = 0x02040Au;
+          sprite.alpha[idx] = toByte(fall * fall * 135.0f);
+        }
       }
-      blendPixel(x, y, toByte(r), toByte(g), toByte(b), toByte(cov * 255.0f));
     }
   }
+}
+
+void GlassySurface::blitSprite(const CachedSprite &sprite) {
+  int bw = sprite.bounds.w, bh = sprite.bounds.h;
+  for (int sy = 0; sy < bh; ++sy) {
+    unsigned int *dstRow =
+        &pixels[size_t((sprite.bounds.y + sy) * width + sprite.bounds.x)];
+    const unsigned int *srcRgb = &sprite.rgb[size_t(sy * bw)];
+    const unsigned char *srcA = &sprite.alpha[size_t(sy * bw)];
+    for (int sx = 0; sx < bw; ++sx) {
+      unsigned char a = srcA[sx];
+      if (a == 0)
+        continue;
+      if (a == 255) {
+        dstRow[sx] = srcRgb[sx];
+      } else {
+        unsigned int inv = 256u - a;
+        unsigned int sc = srcRgb[sx];
+        unsigned int dc = dstRow[sx];
+        unsigned int r =
+            (((sc >> 16) & 0xFFu) * a + ((dc >> 16) & 0xFFu) * inv) >> 8;
+        unsigned int g =
+            (((sc >> 8) & 0xFFu) * a + ((dc >> 8) & 0xFFu) * inv) >> 8;
+        unsigned int b = ((sc & 0xFFu) * a + (dc & 0xFFu) * inv) >> 8;
+        dstRow[sx] = (r << 16) | (g << 8) | b;
+      }
+    }
+  }
+}
+
+void GlassySurface::drawRoundedImageCached(const std::vector<Pixel> &img,
+                                           int imgSide, unsigned version,
+                                           Point center, double scale,
+                                           int radius, bool withShadow) {
+  if (img.empty() || imgSide <= 0)
+    return;
+  if (coverCache.version != version ||
+      std::fabs(coverCache.scale - scale) > 0.0015) {
+    rebuildSprite(coverCache, img, imgSide, version, center, scale, radius,
+                  withShadow);
+  }
+  blitSprite(coverCache);
+}
+
+void GlassySurface::drawRoundedImageMini(const std::vector<Pixel> &img,
+                                         int imgSide, unsigned version,
+                                         Point center, int targetSide,
+                                         int radius) {
+  if (img.empty() || imgSide <= 0)
+    return;
+  double scale = double(targetSide) / double(imgSide);
+  if (miniCache.version != version) {
+    rebuildSprite(miniCache, img, imgSide, version, center, scale, radius,
+                  false);
+  }
+  blitSprite(miniCache);
 }
 
 void GlassySurface::drawContourBuffer(const unsigned int *buf, int bufSide,
@@ -615,127 +856,61 @@ void GlassySurface::drawContourBuffer(const unsigned int *buf, int bufSide,
                                       const ThemeColors &theme) {
   if (!buf || bufSide <= 0 || dest.w <= 0 || dest.h <= 0)
     return;
+  int rad = std::min(radius, std::min(dest.w / 2, dest.h / 2));
+  int innerTop = dest.y + rad, innerBot = dest.y + dest.h - 1 - rad;
+  Pixel acc = toPixel(theme.accent);
+  unsigned int br = 165u + (acc[0] * 90u >> 8);
+  unsigned int bg = 165u + (acc[1] * 90u >> 8);
+  unsigned int bb = 165u + (acc[2] * 90u >> 8);
+  bool oneToOne = (dest.w == bufSide && dest.h == bufSide);
+
+  if (oneToOne) {
+    // Fast path for 300x300 direct copy with rounded corners
+    for (int y = dest.y; y < dest.y + dest.h; ++y) {
+      int sy = y - dest.y;
+      if (y >= innerTop && y <= innerBot) {
+        std::memcpy(&pixels[size_t(y * width + dest.x)],
+                    &buf[size_t(sy * bufSide)], size_t(bufSide) * 4);
+      } else {
+        float halfW = dest.w * 0.5f, halfH = dest.h * 0.5f;
+        float fcx = dest.x + halfW, fcy = dest.y + halfH;
+        float py = y - fcy;
+        for (int x = dest.x; x < dest.x + dest.w; ++x) {
+          float sd = roundedBoxSdf(x - fcx, py, halfW, halfH, float(rad));
+          if (sd > 0.75f)
+            continue;
+          unsigned int px = buf[size_t(sy * bufSide + (x - dest.x))];
+          unsigned char cov = toByte(clampf(0.5f - sd, 0.0f, 1.0f) * 255.0f);
+          blendPixel(x, y, (unsigned char)((px >> 16) & 0xFFu),
+                     (unsigned char)((px >> 8) & 0xFFu),
+                     (unsigned char)(px & 0xFFu), cov);
+        }
+      }
+    }
+    drawRoundedBorder(dest, rad, (unsigned char)br, (unsigned char)bg,
+                      (unsigned char)bb, 64);
+    return;
+  }
+
   float halfW = dest.w * 0.5f, halfH = dest.h * 0.5f;
   float fcx = dest.x + halfW, fcy = dest.y + halfH;
-  float rad = std::min(float(radius), std::min(halfW, halfH));
-  Pixel acc = toPixel(theme.accent);
-
-  int x0 = std::max(0, dest.x - 1), x1 = std::min(width - 1, dest.x + dest.w + 1);
-  int y0 = std::max(0, dest.y - 1), y1 = std::min(height - 1, dest.y + dest.h + 1);
-  for (int y = y0; y <= y1; ++y) {
-    int sy = clampf(float(y - dest.y) / float(dest.h), 0.0f, 0.999f) * bufSide;
-    for (int x = x0; x <= x1; ++x) {
-      float sd = roundedBoxSdf(x - fcx, y - fcy, halfW, halfH, rad);
+  for (int y = dest.y; y < dest.y + dest.h; ++y) {
+    int sy = (y - dest.y) * bufSide / dest.h;
+    float py = y - fcy;
+    for (int x = dest.x; x < dest.x + dest.w; ++x) {
+      float sd = roundedBoxSdf(x - fcx, py, halfW, halfH, float(rad));
       if (sd > 0.75f)
         continue;
-      float cov = clampf(0.5f - sd, 0.0f, 1.0f);
-      int sx = clampf(float(x - dest.x) / float(dest.w), 0.0f, 0.999f) * bufSide;
+      int sx = (x - dest.x) * bufSide / dest.w;
       unsigned int px = buf[size_t(sy * bufSide + sx)];
-      float r = float((px >> 16) & 0xFFu);
-      float g = float((px >> 8) & 0xFFu);
-      float b = float(px & 0xFFu);
-      if (sd > -1.2f) {
-        float edge = clampf(1.2f + sd, 0.0f, 1.0f) * 0.24f;
-        r = r * (1.0f - edge) + (165.0f + acc[0] * 0.35f) * edge;
-        g = g * (1.0f - edge) + (165.0f + acc[1] * 0.35f) * edge;
-        b = b * (1.0f - edge) + (165.0f + acc[2] * 0.35f) * edge;
-      }
-      blendPixel(x, y, toByte(r), toByte(g), toByte(b), toByte(cov * 255.0f));
+      unsigned char cov = toByte(clampf(0.5f - sd, 0.0f, 1.0f) * 255.0f);
+      blendPixel(x, y, (unsigned char)((px >> 16) & 0xFFu),
+                 (unsigned char)((px >> 8) & 0xFFu),
+                 (unsigned char)(px & 0xFFu), cov);
     }
   }
-}
-
-void GlassySurface::drawBlurredText(HFONT font, const std::wstring &text,
-                                    Rect rect, Rect clipRect, Pixel color,
-                                    float opacity, int blurRadius) {
-  if (!blurDC || !blurBits || text.empty() || opacity <= 0.01f)
-    return;
-  int rw = std::min(blurW, rect.w);
-  int rh = std::min(blurH, rect.h);
-  if (rw <= 0 || rh <= 0)
-    return;
-
-  // Quick reject against clipRect
-  if (rect.y + rh <= clipRect.y || rect.y >= clipRect.y + clipRect.h)
-    return;
-
-  for (int y = 0; y < rh; ++y)
-    std::memset(&blurBits[size_t(y * blurW)], 0, size_t(rw) * sizeof(unsigned int));
-
-  HFONT oldFont = (HFONT)SelectObject(blurDC, font);
-  SetTextColor(blurDC, RGB(255, 255, 255));
-  RECT rc = {0, 0, rw, rh};
-  DrawTextW(blurDC, text.c_str(), (int)text.size(), &rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
-                DT_NOPREFIX);
-  SelectObject(blurDC, oldFont);
-
-  for (int y = 0; y < rh; ++y) {
-    const unsigned int *src = &blurBits[size_t(y * blurW)];
-    unsigned char *dst = &alphaBufA[size_t(y * rw)];
-    for (int x = 0; x < rw; ++x) {
-      unsigned int p = src[x];
-      dst[x] = (unsigned char)((((p >> 16) & 0xFFu) + ((p >> 8) & 0xFFu) +
-                                (p & 0xFFu)) /
-                               3u);
-    }
-  }
-
-  int rad = std::max(0, std::min(blurRadius, 4));
-  if (rad > 0) {
-    int win = rad * 2 + 1;
-    // Horizontal box blur pass
-    for (int y = 0; y < rh; ++y) {
-      const unsigned char *in = &alphaBufA[size_t(y * rw)];
-      unsigned char *out = &alphaBufB[size_t(y * rw)];
-      int sum = 0;
-      for (int k = -rad; k <= rad; ++k)
-        sum += in[std::max(0, std::min(rw - 1, k))];
-      for (int x = 0; x < rw; ++x) {
-        out[x] = (unsigned char)(sum / win);
-        int left = std::max(0, x - rad);
-        int right = std::min(rw - 1, x + rad + 1);
-        sum += in[right] - in[left];
-      }
-    }
-    // Vertical box blur pass
-    for (int x = 0; x < rw; ++x) {
-      int sum = 0;
-      for (int k = -rad; k <= rad; ++k)
-        sum += alphaBufB[size_t(std::max(0, std::min(rh - 1, k)) * rw + x)];
-      for (int y = 0; y < rh; ++y) {
-        alphaBufA[size_t(y * rw + x)] = (unsigned char)(sum / win);
-        int top = std::max(0, y - rad);
-        int bot = std::min(rh - 1, y + rad + 1);
-        sum += alphaBufB[size_t(bot * rw + x)] - alphaBufB[size_t(top * rw + x)];
-      }
-    }
-  }
-
-  int yStart = std::max(0, clipRect.y - rect.y);
-  int yEnd = std::min(rh, clipRect.y + clipRect.h - rect.y);
-  int xStart = std::max(0, clipRect.x - rect.x);
-  int xEnd = std::min(rw, clipRect.x + clipRect.w - rect.x);
-  for (int y = yStart; y < yEnd; ++y) {
-    int sy = rect.y + y;
-    float edgeFade = 1.0f;
-    int topDist = sy - clipRect.y;
-    int botDist = (clipRect.y + clipRect.h) - sy;
-    if (topDist < 36)
-      edgeFade = std::min(edgeFade, topDist / 36.0f);
-    if (botDist < 36)
-      edgeFade = std::min(edgeFade, botDist / 36.0f);
-    float lineScale = opacity * clampf(edgeFade, 0.0f, 1.0f);
-    if (lineScale <= 0.01f)
-      continue;
-    const unsigned char *row = &alphaBufA[size_t(y * rw)];
-    for (int x = xStart; x < xEnd; ++x) {
-      if (row[x] == 0)
-        continue;
-      blendPixel(rect.x + x, sy, color[0], color[1], color[2],
-                 toByte(row[x] * lineScale));
-    }
-  }
+  drawRoundedBorder(dest, rad, (unsigned char)br, (unsigned char)bg,
+                    (unsigned char)bb, 64);
 }
 
 void GlassySurface::drawText(HDC hdc, HFONT font, const std::wstring &text,

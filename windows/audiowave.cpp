@@ -6,13 +6,17 @@
 #include "libs/graphics.h"
 
 #include <commdlg.h>
+#include <mmsystem.h>
 #include <shellapi.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -20,7 +24,7 @@ namespace {
 const int width = GlassySurface::width;
 const int height = GlassySurface::height;
 
-enum ViewMode { VIEW_STUDIO = 0, VIEW_COMPARE = 1, VIEW_LYRICS = 2 };
+enum RepeatMode { REPEAT_NONE = 0, REPEAT_ALL = 1, REPEAT_ONE = 2 };
 
 HWND bgiWindow = nullptr;
 HICON appIconBig = nullptr;
@@ -28,7 +32,7 @@ HICON appIconSmall = nullptr;
 WNDPROC originalWndProc = nullptr;
 CRITICAL_SECTION dropLock;
 bool dropLockReady = false;
-std::wstring pendingDrop;
+std::vector<std::wstring> pendingDrops;
 std::atomic<int> pendingWheel(0);
 std::atomic<bool> windowClosing(false);
 
@@ -51,11 +55,18 @@ LRESULT CALLBACK audioWaveWndProc(HWND hwnd, UINT msg, WPARAM wParam,
   switch (msg) {
   case WM_DROPFILES: {
     HDROP drop = reinterpret_cast<HDROP>(wParam);
+    UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+    std::vector<std::wstring> paths;
     wchar_t dropped[4096] = {};
-    if (DragQueryFileW(drop, 0, dropped,
-                       sizeof(dropped) / sizeof(dropped[0])) > 0) {
+    for (UINT i = 0; i < count; ++i) {
+      if (DragQueryFileW(drop, i, dropped,
+                         sizeof(dropped) / sizeof(dropped[0])) > 0) {
+        paths.emplace_back(dropped);
+      }
+    }
+    if (!paths.empty()) {
       EnterCriticalSection(&dropLock);
-      pendingDrop = dropped;
+      pendingDrops.swap(paths);
       LeaveCriticalSection(&dropLock);
     }
     DragFinish(drop);
@@ -132,70 +143,57 @@ void detachWindowHooks() {
   }
 }
 
-std::wstring takeDroppedFile() {
+std::vector<std::wstring> takeDroppedFiles() {
   if (!dropLockReady)
     return {};
   EnterCriticalSection(&dropLock);
-  std::wstring path;
-  if (!pendingDrop.empty())
-    path.swap(pendingDrop);
+  std::vector<std::wstring> paths;
+  if (!pendingDrops.empty())
+    paths.swap(pendingDrops);
   LeaveCriticalSection(&dropLock);
-  return path;
+  return paths;
 }
 
 struct LayoutRects {
-  Rect btnOpen = {178, 16, 98, 36};
-  Rect topPill = {294, 16, 540, 36};
-  Rect modeBar = {856, 15, 396, 38};
-  Rect tabStudio = {860, 18, 128, 32};
-  Rect tabCompare = {990, 18, 128, 32};
-  Rect tabLyrics = {1120, 18, 128, 32};
+  Rect btnOpen = {178, 16, 102, 36};
+  Rect topPill = {296, 16, 956, 36};
 
   Rect leftPanel = {28, 66, 424, 532};
   Rect rightPanel = {472, 66, 780, 532};
-  Rect fullPanel = {28, 66, 1224, 532};
 
   Rect studioContour = {498, 90, 300, 300};
   Rect studioSpectrum = {824, 210, 404, 180};
   Rect studioWave = {498, 412, 730, 166};
 
-  Rect compareLeft = {164, 84, 276, 276};
-  Rect compareRight = {840, 84, 276, 276};
-  Rect compareWave = {56, 416, 706, 160};
-  Rect compareSpectrum = {788, 416, 436, 160};
-
-  Rect lyricsViewport = {506, 94, 712, 464};
-  Rect lyricsWave = {52, 458, 376, 118};
-
   Rect playerBar = {28, 612, 1224, 92};
-  Rect btnRestart = {526, 622, 40, 40};
-  Rect btnBack5 = {572, 622, 40, 40};
+  // Exact requested transport order:
+  // 1. Aleatorio | 2. Retroceder | 3. Pausa/Play | 4. Pasar | 5. Repetir
+  Rect btnShuffle = {526, 622, 40, 40};
+  Rect btnPrev = {572, 622, 40, 40};
   Rect btnPlay = {618, 620, 44, 44};
-  Rect btnFwd5 = {668, 622, 40, 40};
-  Rect btnCompareMini = {714, 622, 40, 40};
+  Rect btnNext = {668, 622, 40, 40};
+  Rect btnRepeat = {714, 622, 40, 40};
 
   Rect scrubberHit = {446, 670, 388, 28};
-  Rect btnMute = {920, 638, 40, 40};
-  Rect btnVolMinus = {962, 640, 32, 36};
-  Rect volHit = {998, 642, 112, 32};
-  Rect btnVolPlus = {1114, 640, 32, 36};
-  Rect btnLyricsMini = {1194, 638, 40, 40};
-};
-
-struct LyricDisplayItem {
-  float time;
-  std::wstring text;
-  bool backgroundVocal;
+  Rect btnMute = {944, 638, 40, 40};
+  Rect btnVolMinus = {988, 640, 32, 36};
+  Rect volHit = {1024, 642, 112, 32};
+  Rect btnVolPlus = {1140, 640, 32, 36};
 };
 
 struct Player {
   Cover cover;
+  unsigned coverVersion = 0;
   std::wstring title = L"Elige una canción para comenzar";
   std::wstring artist = L"Arrastra MP3, WAV o FLAC a la ventana o pulsa O";
   std::wstring formatBadge = L"LISTO";
-  std::wstring statusText = L"Arrastra una canción o pulsa O para abrir";
 
-  ViewMode view = VIEW_STUDIO;
+  std::vector<std::wstring> playlist;
+  size_t playlistIndex = 0;
+  bool shuffle = false;
+  RepeatMode repeat = REPEAT_NONE;
+  bool endHandled = false;
+
   ThemeColors currentTheme = defaultTheme();
   ThemeColors targetTheme = defaultTheme();
 
@@ -209,14 +207,9 @@ struct Player {
   float coverScale = 0.95f;
   float vinylAngle = 0.0f;
   float vinylSpeed = 0.0f;
-  float modePillX = 860.0f;
   float scrubHover = 0.0f;
   float volHover = 0.0f;
-  float lyricScrollY = 0.0f;
-  bool lyricScrollInit = false;
 
-  int hoveredLyric = -1;
-  int activeBtn = -1;
   int savedVolume = 100;
   bool draggingVolume = false;
   bool draggingSeek = false;
@@ -229,6 +222,21 @@ void resetContourCanvas(Player &player) {
   std::fill(player.contourCanvas.begin(), player.contourCanvas.end(),
             0x0D121Cu);
   player.drawnSegments = 0;
+}
+
+std::wstring toLowerWide(std::wstring s) {
+  for (wchar_t &c : s)
+    if (c >= L'A' && c <= L'Z')
+      c = wchar_t(c - L'A' + L'a');
+  return s;
+}
+
+bool isAudioFile(const std::wstring &path) {
+  size_t dot = path.find_last_of(L'.');
+  if (dot == std::wstring::npos)
+    return false;
+  std::wstring ext = toLowerWide(path.substr(dot));
+  return ext == L".mp3" || ext == L".wav" || ext == L".flac";
 }
 
 std::wstring uppercaseExt(const std::wstring &path) {
@@ -276,18 +284,55 @@ std::wstring formatWithCommas(size_t value) {
   return out;
 }
 
-void openTrack(Player &player, const std::wstring &path) {
-  if (!audio::open(path)) {
-    player.statusText = L"No se pudo reproducir el archivo seleccionado";
-    return;
+void scanFolderPlaylist(Player &player, const std::wstring &selectedPath) {
+  player.playlist.clear();
+  player.playlistIndex = 0;
+  size_t sep = selectedPath.find_last_of(L"\\/");
+  std::wstring folder =
+      (sep == std::wstring::npos) ? L"" : selectedPath.substr(0, sep + 1);
+  std::wstring pattern = folder + L"*.*";
+  WIN32_FIND_DATAW fd = {};
+  HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+  if (hFind != INVALID_HANDLE_VALUE) {
+    do {
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        continue;
+      std::wstring full = folder + fd.cFileName;
+      if (isAudioFile(full))
+        player.playlist.push_back(full);
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
   }
+  std::sort(player.playlist.begin(), player.playlist.end(),
+            [](const std::wstring &a, const std::wstring &b) {
+              return toLowerWide(a) < toLowerWide(b);
+            });
+  std::wstring targetLow = toLowerWide(selectedPath);
+  bool found = false;
+  for (size_t i = 0; i < player.playlist.size(); ++i) {
+    if (toLowerWide(player.playlist[i]) == targetLow) {
+      player.playlistIndex = i;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    player.playlist.insert(player.playlist.begin(), selectedPath);
+    player.playlistIndex = 0;
+  }
+}
+
+bool loadTrackInternal(Player &player, const std::wstring &path) {
+  if (!audio::open(path))
+    return false;
   size_t sep = path.find_last_of(L"\\/");
   std::wstring fileName =
       (sep == std::wstring::npos) ? path : path.substr(sep + 1);
 
   player.cover = loadCover(path);
+  ++player.coverVersion;
   resetContourCanvas(player);
-  player.lyricScrollInit = false;
+  player.endHandled = false;
   player.formatBadge = uppercaseExt(path);
 
   player.title =
@@ -295,24 +340,94 @@ void openTrack(Player &player, const std::wstring &path) {
   if (!player.cover.artist.empty()) {
     player.artist = player.cover.artist;
   } else if (!player.cover.pixels.empty()) {
-    player.artist = player.formatBadge + L" · Portada detectada";
+    player.artist = player.formatBadge + L" · Portada cargada";
   } else {
     player.artist = player.formatBadge + L" · Sin portada (coloca cover.jpg)";
   }
 
   player.targetTheme = player.cover.hasPalette ? themeFromCover(player.cover)
                                                : defaultTheme();
-  if (player.cover.pixels.empty()) {
-    player.statusText =
-        player.formatBadge + L" · Sin portada · Coloca cover.jpg junto al audio";
-  } else if (player.cover.segments.empty()) {
-    player.statusText =
-        player.formatBadge + L" · Portada cargada sin contornos detectados";
-  } else {
-    player.statusText = player.formatBadge + L" · Sobel + Bresenham · " +
-                        formatWithCommas(player.cover.segments.size()) +
-                        L" trazos";
+  return true;
+}
+
+void openTrack(Player &player, const std::wstring &path) {
+  if (!loadTrackInternal(player, path)) {
+    player.artist = L"No se pudo reproducir el archivo seleccionado";
+    return;
   }
+  scanFolderPlaylist(player, path);
+}
+
+void openDroppedList(Player &player, const std::vector<std::wstring> &paths) {
+  std::vector<std::wstring> valid;
+  for (const auto &p : paths)
+    if (isAudioFile(p))
+      valid.push_back(p);
+  if (valid.empty())
+    return;
+  if (valid.size() == 1) {
+    openTrack(player, valid[0]);
+    return;
+  }
+  if (loadTrackInternal(player, valid[0])) {
+    player.playlist = std::move(valid);
+    player.playlistIndex = 0;
+  }
+}
+
+size_t pickRandomIndex(size_t total, size_t current) {
+  if (total <= 1)
+    return 0;
+  size_t next = (size_t)(std::rand() % (int)(total - 1));
+  return next >= current ? next + 1 : next;
+}
+
+void playNextTrack(Player &player, bool userTriggered) {
+  if (!audio::hasTrack())
+    return;
+  if (player.playlist.size() <= 1) {
+    if (userTriggered || player.repeat != REPEAT_NONE) {
+      audio::restart();
+      resetContourCanvas(player);
+      player.endHandled = false;
+    }
+    return;
+  }
+  size_t nextIdx = player.playlistIndex;
+  if (player.shuffle) {
+    nextIdx = pickRandomIndex(player.playlist.size(), player.playlistIndex);
+  } else if (player.playlistIndex + 1 < player.playlist.size()) {
+    nextIdx = player.playlistIndex + 1;
+  } else if (userTriggered || player.repeat == REPEAT_ALL) {
+    nextIdx = 0;
+  } else {
+    return;
+  }
+  player.playlistIndex = nextIdx;
+  loadTrackInternal(player, player.playlist[nextIdx]);
+}
+
+void playPrevTrack(Player &player) {
+  if (!audio::hasTrack())
+    return;
+  if (audio::position() > 3.0f || player.playlist.size() <= 1) {
+    audio::restart();
+    resetContourCanvas(player);
+    player.endHandled = false;
+    return;
+  }
+  size_t prevIdx = player.shuffle
+                       ? pickRandomIndex(player.playlist.size(),
+                                         player.playlistIndex)
+                       : (player.playlistIndex == 0
+                              ? player.playlist.size() - 1
+                              : player.playlistIndex - 1);
+  player.playlistIndex = prevIdx;
+  loadTrackInternal(player, player.playlist[prevIdx]);
+}
+
+void cycleRepeatMode(Player &player) {
+  player.repeat = static_cast<RepeatMode>((int(player.repeat) + 1) % 3);
 }
 
 void chooseTrack(Player &player) {
@@ -343,44 +458,30 @@ void toggleMute(Player &player) {
   }
 }
 
-std::vector<LyricDisplayItem> buildDisplayLyrics(const Player &player) {
-  std::vector<LyricDisplayItem> items;
-  float dur = audio::duration() > 0.0f ? audio::duration() : 180.0f;
-  if (!player.cover.lyrics.empty()) {
-    bool hasTimed = player.cover.lyrics.front().time >= 0.0f;
-    size_t n = player.cover.lyrics.size();
-    for (size_t i = 0; i < n; ++i) {
-      float t = hasTimed ? player.cover.lyrics[i].time
-                         : (n > 1 ? dur * float(i) / float(n) : 0.0f);
-      items.push_back(
-          {t, player.cover.lyrics[i].text, player.cover.lyrics[i].backgroundVocal});
-    }
-    return items;
+std::wstring buildStatusLine(const Player &player) {
+  if (!audio::hasTrack())
+    return L"Arrastra MP3, WAV o FLAC a la ventana o pulsa O para abrir";
+  std::wstring s = player.formatBadge;
+  if (!player.cover.segments.empty()) {
+    s += L" · Algoritmo de Bresenham · " +
+         formatWithCommas(player.cover.segments.size()) + L" líneas";
+  } else {
+    s += L" · Sin portada (coloca cover.jpg junto al audio)";
   }
-
-  // Fallback interactive GlassyFlow chapters synced to track & contour progress
-  items.push_back({0.0f, L"Inicio de reproducción y análisis PCM", false});
-  items.push_back({dur * 0.14f, L"Suavizado Gaussiano 3×3 por canal RGB", false});
-  items.push_back(
-      {dur * 0.28f, L"(Gradientes Sobel multicanal activos)", true});
-  items.push_back(
-      {dur * 0.42f, L"Supresión de no máximos e histéresis Canny", false});
-  items.push_back(
-      {dur * 0.58f, L"Trazado progresivo de contornos con Bresenham", false});
-  items.push_back(
-      {dur * 0.74f, L"(Onda DDA reflejada con matriz homogénea RefX)", true});
-  items.push_back(
-      {dur * 0.88f, L"Reconstrucción geométrica completada al 100%", false});
-  return items;
-}
-
-int findActiveLyric(const std::vector<LyricDisplayItem> &items, float sec) {
-  int active = 0;
-  for (size_t i = 0; i < items.size(); ++i) {
-    if (sec + 0.08f >= items[i].time)
-      active = (int)i;
+  if (player.playlist.size() > 1) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%u/%u",
+                  (unsigned)(player.playlistIndex + 1),
+                  (unsigned)player.playlist.size());
+    s += L" · Pista " + asciiToWide(buf);
   }
-  return active;
+  if (player.shuffle)
+    s += L" · Aleatorio";
+  if (player.repeat == REPEAT_ALL)
+    s += L" · Repetir todas";
+  else if (player.repeat == REPEAT_ONE)
+    s += L" · Repetir canción";
+  return s;
 }
 
 bool handleKeyboard(Player &player) {
@@ -396,6 +497,10 @@ bool handleKeyboard(Player &player) {
         audio::seekSeconds(audio::position() - 5.0f);
       else if (arrow == KEY_RIGHT)
         audio::seekSeconds(audio::position() + 5.0f);
+      else if (arrow == KEY_PGUP)
+        playPrevTrack(player);
+      else if (arrow == KEY_PGDN)
+        playNextTrack(player, true);
       continue;
     }
     switch (key) {
@@ -405,25 +510,31 @@ bool handleKeyboard(Player &player) {
     case 'O':
       chooseTrack(player);
       break;
-    case 'v':
-    case 'V':
-      player.view = (player.view == VIEW_COMPARE) ? VIEW_STUDIO : VIEW_COMPARE;
+    case 's':
+    case 'S':
+      player.shuffle = !player.shuffle;
       break;
-    case 'l':
-    case 'L':
-      player.view = (player.view == VIEW_LYRICS) ? VIEW_STUDIO : VIEW_LYRICS;
+    case 'p':
+    case 'P':
+      playPrevTrack(player);
+      break;
+    case 'n':
+    case 'N':
+      playNextTrack(player, true);
+      break;
+    case 'r':
+    case 'R':
+      cycleRepeatMode(player);
       break;
     case 'm':
     case 'M':
       toggleMute(player);
       break;
-    case 'r':
-    case 'R':
-      audio::restart();
-      resetContourCanvas(player);
-      break;
     case ' ':
-      audio::togglePlayback();
+      if (audio::hasTrack())
+        audio::togglePlayback();
+      else
+        chooseTrack(player);
       break;
     case '+':
     case '=':
@@ -437,9 +548,8 @@ bool handleKeyboard(Player &player) {
   return true;
 }
 
-void handleMouse(Player &player, const LayoutRects &ui,
-                 const std::vector<LyricDisplayItem> &lyrics) {
-  int mx = mousex(), my = mousey();
+void handleMouse(Player &player, const LayoutRects &ui) {
+  int mx = mousex();
   bool lDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
 
   if (player.draggingVolume && !lDown)
@@ -447,20 +557,7 @@ void handleMouse(Player &player, const LayoutRects &ui,
   if (player.draggingSeek && !lDown) {
     audio::seek(player.dragSeekFraction);
     player.draggingSeek = false;
-  }
-
-  // Hover detection for interactive GlassyFlow lyrics
-  player.hoveredLyric = -1;
-  if (player.view == VIEW_LYRICS && ui.lyricsViewport.contains(mx, my)) {
-    const int spacing = 58;
-    int baseY = ui.lyricsViewport.y + ui.lyricsViewport.h / 2 - 26;
-    for (size_t i = 0; i < lyrics.size(); ++i) {
-      int ly = baseY + int(i) * spacing - (int)round(player.lyricScrollY);
-      if (my >= ly && my < ly + 48) {
-        player.hoveredLyric = (int)i;
-        break;
-      }
-    }
+    player.endHandled = false;
   }
 
   if (ismouseclick(WM_LBUTTONDOWN)) {
@@ -468,33 +565,25 @@ void handleMouse(Player &player, const LayoutRects &ui,
     getmouseclick(WM_LBUTTONDOWN, x, y);
     if (ui.btnOpen.contains(x, y) || ui.topPill.contains(x, y)) {
       chooseTrack(player);
-    } else if (ui.tabStudio.contains(x, y)) {
-      player.view = VIEW_STUDIO;
-    } else if (ui.tabCompare.contains(x, y)) {
-      player.view = VIEW_COMPARE;
-    } else if (ui.tabLyrics.contains(x, y)) {
-      player.view = VIEW_LYRICS;
+    } else if (ui.btnShuffle.contains(x, y)) {
+      player.shuffle = !player.shuffle;
+    } else if (ui.btnPrev.contains(x, y)) {
+      playPrevTrack(player);
     } else if (ui.btnPlay.contains(x, y)) {
       if (audio::hasTrack())
         audio::togglePlayback();
       else
         chooseTrack(player);
-    } else if (ui.btnRestart.contains(x, y)) {
-      audio::restart();
-      resetContourCanvas(player);
-    } else if (ui.btnBack5.contains(x, y)) {
-      audio::seekSeconds(audio::position() - 5.0f);
-    } else if (ui.btnFwd5.contains(x, y)) {
-      audio::seekSeconds(audio::position() + 5.0f);
-    } else if (ui.btnCompareMini.contains(x, y)) {
-      player.view = (player.view == VIEW_COMPARE) ? VIEW_STUDIO : VIEW_COMPARE;
-    } else if (ui.btnLyricsMini.contains(x, y)) {
-      player.view = (player.view == VIEW_LYRICS) ? VIEW_STUDIO : VIEW_LYRICS;
+    } else if (ui.btnNext.contains(x, y)) {
+      playNextTrack(player, true);
+    } else if (ui.btnRepeat.contains(x, y)) {
+      cycleRepeatMode(player);
     } else if (ui.scrubberHit.contains(x, y) && audio::duration() > 0.0f) {
       player.draggingSeek = true;
       player.dragSeekFraction =
           std::max(0.0f, std::min(1.0f, float(x - 450) / 380.0f));
       audio::seek(player.dragSeekFraction);
+      player.endHandled = false;
     } else if (ui.btnMute.contains(x, y)) {
       toggleMute(player);
     } else if (ui.btnVolMinus.contains(x, y)) {
@@ -503,11 +592,7 @@ void handleMouse(Player &player, const LayoutRects &ui,
       audio::setVolume(audio::volume() + 5);
     } else if (ui.volHit.contains(x, y)) {
       player.draggingVolume = true;
-      audio::setVolume((int)round(float(x - 1002) * 100.0f / 104.0f));
-    } else if (player.view == VIEW_LYRICS && player.hoveredLyric >= 0 &&
-               (size_t)player.hoveredLyric < lyrics.size() &&
-               audio::duration() > 0.0f) {
-      audio::seekSeconds(lyrics[(size_t)player.hoveredLyric].time);
+      audio::setVolume((int)round(float(x - 1028) * 100.0f / 104.0f));
     }
   }
 
@@ -517,11 +602,12 @@ void handleMouse(Player &player, const LayoutRects &ui,
     if (player.draggingSeek) {
       audio::seek(player.dragSeekFraction);
       player.draggingSeek = false;
+      player.endHandled = false;
     }
   }
 
   if (player.draggingVolume)
-    audio::setVolume((int)round(float(mx - 1002) * 100.0f / 104.0f));
+    audio::setVolume((int)round(float(mx - 1028) * 100.0f / 104.0f));
   if (player.draggingSeek && audio::duration() > 0.0f) {
     player.dragSeekFraction =
         std::max(0.0f, std::min(1.0f, float(mx - 450) / 380.0f));
@@ -537,32 +623,28 @@ void drawThickLine(Point a, Point b, int color) {
 
 void drawVinylDisc(GlassySurface &surf, Point center, int radius, float angle,
                    const ThemeColors &theme) {
-  // Soft shadow behind vinyl
-  surf.drawSoftCircle(float(center.x), float(center.y + 8), float(radius + 6),
-                      2, 4, 10, 120);
-  // Vinyl dark body
+  surf.drawSoftCircle(float(center.x), float(center.y + 8), float(radius + 5),
+                      2, 4, 10, 115);
   surf.drawSoftCircle(float(center.x), float(center.y), float(radius), 14, 16,
                       22, 245);
   surf.drawSoftCircle(float(center.x), float(center.y), float(radius - 2), 20,
                       23, 31, 255);
 
   bindCanvas(surf.pixels.data(), width, height);
-  // Concentric grooves using midpointCircle
   setCanvasAlpha(42);
   int grooveCol = COLOR(255, 255, 255);
   for (int r = radius - 8; r > radius * 42 / 100; r -= 7)
     midpointCircle(center, r, grooveCol);
 
-  // Outer specular rim
   setCanvasAlpha(95);
   midpointCircle(center, radius - 1, COLOR(255, 255, 255));
 
-  // Elliptical vinyl light sheen using midpointEllipse (primitivas.md)
+  // Elipse Punto Medio
   setCanvasAlpha(38);
   midpointEllipse(center, radius - 12, radius / 3, toBgiColor(theme.accent));
   midpointEllipse(center, radius / 3, radius - 12, COLOR(255, 255, 255));
 
-  // Rotating groove/label markers via 3x3 pivotRotation matrix (primitivas.md)
+  // Rotación respecto a pivote (Matriz homogénea 3x3)
   Matrix3 rot = pivotRotation(center.x, center.y, angle);
   int innerR = radius * 38 / 100;
   int outerR = radius - 12;
@@ -578,14 +660,13 @@ void drawVinylDisc(GlassySurface &surf, Point center, int radius, float angle,
     bresenham(p0, p1, i % 2 == 0 ? accentCol : COLOR(255, 255, 255));
   }
 
-  // Center dynamic label + spindle hole
   Pixel acc = toPixel(theme.accent);
   Pixel acc2 = toPixel(theme.accent2);
   surf.drawSoftCircle(float(center.x), float(center.y), float(innerR), acc[0],
                       acc[1], acc[2], 215);
   surf.drawSoftCircle(float(center.x), float(center.y), float(innerR - 6),
                       acc2[0], acc2[1], acc2[2], 145);
-  // Rotating indicator tick on the vinyl label
+
   Point l0 = transform(rot, center.x + 8, center.y);
   Point l1 = transform(rot, center.x + innerR - 5, center.y);
   setCanvasAlpha(230);
@@ -602,21 +683,13 @@ void drawEmptyArtwork(GlassySurface &surf, Point center, int sideLen,
                       double scale, float timeSec, const ThemeColors &theme) {
   int sz = (int)round(sideLen * scale);
   Rect r = {center.x - sz / 2, center.y - sz / 2, sz, sz};
-  GlassStyle st;
-  st.radius = 16;
-  st.frostAlpha = 22;
-  st.darkAlpha = 130;
-  st.borderTopAlpha = 60;
-  st.borderBottomAlpha = 22;
-  st.shadowOffsetY = 10;
-  st.shadowSpread = 18;
-  st.accentGlow = true;
-  surf.drawGlassPanel(r, st, theme);
+  surf.drawRoundedFill(r, 16, 20, 26, 38, 228);
+  Pixel accP = toPixel(theme.accent);
+  surf.drawRoundedBorder(r, 16, accP[0], accP[1], accP[2], 78);
 
   bindCanvas(surf.pixels.data(), width, height);
   int acc = toBgiColor(theme.accent);
   int acc2 = toBgiColor(theme.accent2);
-  // Concentric sonic rings + miniature animated DDA wave emblem
   setCanvasAlpha(75);
   midpointCircle(center, sz * 34 / 100, acc);
   setCanvasAlpha(45);
@@ -645,7 +718,6 @@ void drawMirroredWaveform(GlassySurface &surf, Rect area, float timeSec,
   float amp = float(area.h) * 0.34f;
 
   bindCanvas(surf.pixels.data(), width, height);
-  // Subtle horizon axis via Bresenham
   setCanvasAlpha(42);
   bresenham({x0, midY}, {x0 + waveW, midY}, COLOR(255, 255, 255));
 
@@ -655,10 +727,10 @@ void drawMirroredWaveform(GlassySurface &surf, Rect area, float timeSec,
   int acc = toBgiColor(theme.accent);
   int acc2 = toBgiColor(theme.accent2);
 
-  // Upper primary wave using 3x3 translation * scaling + DDA
+  // Transformación compuesta 3x3: Traslación * Escalamiento (onda principal DDA)
   Matrix3 upperM = multiply(translation(x0, midY),
                             scaling(double(waveW) / double(n - 1), -amp));
-  // Lower mirrored reflection using 3x3 translation * reflectionX * scaling + DDA
+  // Transformación compuesta 3x3: Traslación * Reflexión RefX * Escalamiento
   Matrix3 lowerM = multiply(
       translation(x0, midY + 2),
       multiply(reflectionX(),
@@ -678,13 +750,10 @@ void drawMirroredWaveform(GlassySurface &surf, Rect area, float timeSec,
     Point curU = transform(upperM, double(i), upperV);
     Point curL = transform(lowerM, double(i), upperV);
     if (i > 0) {
-      // Soft halo pass
       setCanvasAlpha(65);
       dda({prevU.x, prevU.y - 1}, {curU.x, curU.y - 1}, acc);
-      // Primary crisp DDA wave
       setCanvasAlpha(240);
       dda(prevU, curU, acc);
-      // Attenuated vertical RefX reflection
       setCanvasAlpha(88);
       dda(prevL, curL, acc2);
     }
@@ -715,18 +784,15 @@ void drawSpectrumBars(GlassySurface &surf, Rect area, const Player &player,
     int h = std::max(3, (int)round(player.smoothBands[(size_t)i] * maxH));
     int topY = baseY - h;
 
-    // Subtle track slot behind bar
     setCanvasAlpha(12);
     scanLine({{x, area.y + 8}, {x + barW, area.y + 8}, {x + barW, baseY},
               {x, baseY}},
              COLOR(255, 255, 255));
 
-    // Reactive audio bar filled via Scan Line (primitivas.md)
-    setCanvasAlpha(215);
+    setCanvasAlpha(220);
     scanLine({{x, topY}, {x + barW, topY}, {x + barW, baseY}, {x, baseY}},
              bgiCol);
 
-    // Floating bright peak cap
     int peakH = std::max(h, (int)round(player.peakBands[(size_t)i] * maxH));
     int peakY = baseY - peakH - 3;
     if (peakY >= area.y + 4) {
@@ -757,16 +823,12 @@ void drawProgressiveContours(GlassySurface &surf, Player &player, Rect dest,
     player.drawnSegments = target;
   }
 
-  // Blit cached contour canvas with rounded corners onto main Glassy surface
   surf.drawContourBuffer(player.contourCanvas.data(), Cover::size, dest, 14,
                          theme);
 
-  // Laser trace glow on most recent Bresenham segments + bright tip halo
   if (target > 0 && !player.cover.segments.empty()) {
     bindCanvas(surf.pixels.data(), width, height);
-    double sx = double(dest.w) / double(Cover::size);
-    double sy = double(dest.h) / double(Cover::size);
-    Matrix3 offset = multiply(translation(dest.x, dest.y), scaling(sx, sy));
+    Matrix3 offset = translation(dest.x, dest.y);
     size_t trail = std::min<size_t>(target, 18);
     int accCol = toBgiColor(theme.accent);
     for (size_t k = 0; k < trail; ++k) {
@@ -798,6 +860,7 @@ void drawTransportIcons(GlassySurface &surf, const Player &player,
   int white = COLOR(242, 246, 252);
   int muted = COLOR(180, 192, 208);
   int acc = toBgiColor(theme.accent);
+  Pixel accP = toPixel(theme.accent);
 
   auto drawCircleHover = [&](Rect r, bool activeState) {
     bool hov = r.contains(mx, my);
@@ -806,44 +869,55 @@ void drawTransportIcons(GlassySurface &surf, const Player &player,
     float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
     if (hov)
       surf.drawSoftCircle(cx, cy, rad, 255, 255, 255, 26);
-    else if (activeState) {
-      Pixel ap = toPixel(theme.accent);
-      surf.drawSoftCircle(cx, cy, rad, ap[0], ap[1], ap[2], 42);
-    }
+    else if (activeState)
+      surf.drawSoftCircle(cx, cy, rad, accP[0], accP[1], accP[2], 36);
   };
 
-  // Restart |<
-  drawCircleHover(ui.btnRestart, false);
+  // 1. Aleatorio (Shuffle)
+  drawCircleHover(ui.btnShuffle, player.shuffle);
   {
-    int cx = ui.btnRestart.x + ui.btnRestart.w / 2;
-    int cy = ui.btnRestart.y + ui.btnRestart.h / 2;
-    int col = ui.btnRestart.contains(mx, my) ? white : muted;
+    int cx = ui.btnShuffle.x + ui.btnShuffle.w / 2;
+    int cy = ui.btnShuffle.y + ui.btnShuffle.h / 2;
+    int col = player.shuffle
+                  ? acc
+                  : (ui.btnShuffle.contains(mx, my) ? white : muted);
     setCanvasAlpha(235);
-    scanLine({{cx - 7, cy - 6}, {cx - 5, cy - 6}, {cx - 5, cy + 6},
-              {cx - 7, cy + 6}},
+    // Upper-left to lower-right crossing arrow
+    drawThickLine({cx - 9, cy - 4}, {cx - 3, cy - 4}, col);
+    drawThickLine({cx - 3, cy - 4}, {cx + 3, cy + 4}, col);
+    drawThickLine({cx + 3, cy + 4}, {cx + 7, cy + 4}, col);
+    scanLine({{cx + 5, cy + 1}, {cx + 10, cy + 4}, {cx + 5, cy + 8}}, col);
+    // Lower-left to upper-right crossing arrow
+    drawThickLine({cx - 9, cy + 4}, {cx - 3, cy + 4}, col);
+    drawThickLine({cx - 3, cy + 4}, {cx + 3, cy - 4}, col);
+    drawThickLine({cx + 3, cy - 4}, {cx + 7, cy - 4}, col);
+    scanLine({{cx + 5, cy - 8}, {cx + 10, cy - 4}, {cx + 5, cy - 1}}, col);
+    if (player.shuffle)
+      surf.drawSoftCircle(float(cx), float(cy + 12), 2.1f, accP[0], accP[1],
+                          accP[2], 245);
+  }
+
+  // 2. Retroceder canción (|<)
+  drawCircleHover(ui.btnPrev, false);
+  {
+    int cx = ui.btnPrev.x + ui.btnPrev.w / 2;
+    int cy = ui.btnPrev.y + ui.btnPrev.h / 2;
+    int col = ui.btnPrev.contains(mx, my) ? white : muted;
+    setCanvasAlpha(235);
+    scanLine({{cx - 7, cy - 6}, {cx - 5, cy - 6}, {cx - 5, cy + 7},
+              {cx - 7, cy + 7}},
              col);
-    scanLine({{cx - 4, cy}, {cx + 6, cy - 6}, {cx + 6, cy + 6}}, col);
+    scanLine({{cx - 4, cy}, {cx + 7, cy - 6}, {cx + 7, cy + 7}}, col);
   }
 
-  // Back -5s <<
-  drawCircleHover(ui.btnBack5, false);
-  {
-    int cx = ui.btnBack5.x + ui.btnBack5.w / 2;
-    int cy = ui.btnBack5.y + ui.btnBack5.h / 2;
-    int col = ui.btnBack5.contains(mx, my) ? white : muted;
-    setCanvasAlpha(235);
-    scanLine({{cx - 8, cy}, {cx - 1, cy - 5}, {cx - 1, cy + 5}}, col);
-    scanLine({{cx, cy}, {cx + 7, cy - 5}, {cx + 7, cy + 5}}, col);
-  }
-
-  // Play / Pause prominent circular button (scale 0.96 on press)
+  // 3. Reproducir / Pausa (Play / Pause)
   {
     bool hov = ui.btnPlay.contains(mx, my);
     float sc = (hov && lDown) ? 0.96f : (hov ? 1.04f : 1.0f);
     float cx = ui.btnPlay.x + ui.btnPlay.w * 0.5f;
     float cy = ui.btnPlay.y + ui.btnPlay.h * 0.5f;
-    Pixel ap = toPixel(theme.accent);
-    surf.drawSoftCircle(cx, cy, 25.0f * sc, ap[0], ap[1], ap[2], hov ? 85 : 48);
+    surf.drawSoftCircle(cx, cy, 25.0f * sc, accP[0], accP[1], accP[2],
+                        hov ? 85 : 48);
     surf.drawSoftCircle(cx, cy, 20.5f * sc, 255, 255, 255, 255);
     setCanvasAlpha(255);
     int darkIcon = COLOR(14, 18, 28);
@@ -857,41 +931,44 @@ void drawTransportIcons(GlassySurface &surf, const Player &player,
                 {icx + 2, icy + 8}},
                darkIcon);
     } else {
-      // Optically centered play triangle (+2px X offset per craft principles)
       scanLine({{icx - 5, icy - 8}, {icx - 5, icy + 8}, {icx + 9, icy}},
                darkIcon);
     }
   }
 
-  // Forward +5s >>
-  drawCircleHover(ui.btnFwd5, false);
+  // 4. Pasar canción (>|)
+  drawCircleHover(ui.btnNext, false);
   {
-    int cx = ui.btnFwd5.x + ui.btnFwd5.w / 2;
-    int cy = ui.btnFwd5.y + ui.btnFwd5.h / 2;
-    int col = ui.btnFwd5.contains(mx, my) ? white : muted;
+    int cx = ui.btnNext.x + ui.btnNext.w / 2;
+    int cy = ui.btnNext.y + ui.btnNext.h / 2;
+    int col = ui.btnNext.contains(mx, my) ? white : muted;
     setCanvasAlpha(235);
-    scanLine({{cx - 7, cy - 5}, {cx - 7, cy + 5}, {cx, cy}}, col);
-    scanLine({{cx + 1, cy - 5}, {cx + 1, cy + 5}, {cx + 8, cy}}, col);
+    scanLine({{cx - 7, cy - 6}, {cx - 7, cy + 7}, {cx + 4, cy}}, col);
+    scanLine({{cx + 5, cy - 6}, {cx + 7, cy - 6}, {cx + 7, cy + 7},
+              {cx + 5, cy + 7}},
+             col);
   }
 
-  // Compare toggle icon (dual split panes)
-  drawCircleHover(ui.btnCompareMini, player.view == VIEW_COMPARE);
+  // 5. Repetir (No repetir / Repetir todas / Repetir canción [1])
+  bool repActive = (player.repeat != REPEAT_NONE);
+  drawCircleHover(ui.btnRepeat, repActive);
   {
-    int cx = ui.btnCompareMini.x + ui.btnCompareMini.w / 2;
-    int cy = ui.btnCompareMini.y + ui.btnCompareMini.h / 2;
-    int col = (player.view == VIEW_COMPARE)
-                  ? acc
-                  : (ui.btnCompareMini.contains(mx, my) ? white : muted);
+    int cx = ui.btnRepeat.x + ui.btnRepeat.w / 2;
+    int cy = ui.btnRepeat.y + ui.btnRepeat.h / 2;
+    int col = repActive ? acc
+                        : (ui.btnRepeat.contains(mx, my) ? white : muted);
     setCanvasAlpha(235);
-    bresenham({cx - 8, cy - 6}, {cx + 8, cy - 6}, col);
-    bresenham({cx + 8, cy - 6}, {cx + 8, cy + 6}, col);
-    bresenham({cx + 8, cy + 6}, {cx - 8, cy + 6}, col);
-    bresenham({cx - 8, cy + 6}, {cx - 8, cy - 6}, col);
-    bresenham({cx, cy - 6}, {cx, cy + 6}, col);
-    if (player.view == VIEW_COMPARE)
-      scanLine({{cx - 7, cy - 5}, {cx - 1, cy - 5}, {cx - 1, cy + 5},
-                {cx - 7, cy + 5}},
-               col);
+    // Top right-pointing loop segment
+    drawThickLine({cx - 7, cy - 1}, {cx - 7, cy - 5}, col);
+    drawThickLine({cx - 7, cy - 5}, {cx + 5, cy - 5}, col);
+    scanLine({{cx + 4, cy - 8}, {cx + 9, cy - 5}, {cx + 4, cy - 1}}, col);
+    // Bottom left-pointing loop segment
+    drawThickLine({cx + 7, cy + 1}, {cx + 7, cy + 5}, col);
+    drawThickLine({cx + 7, cy + 5}, {cx - 5, cy + 5}, col);
+    scanLine({{cx - 4, cy + 1}, {cx - 9, cy + 5}, {cx - 4, cy + 9}}, col);
+    if (repActive)
+      surf.drawSoftCircle(float(cx), float(cy + 12), 2.1f, accP[0], accP[1],
+                          accP[2], 245);
   }
 
   // Speaker / Mute icon
@@ -919,32 +996,35 @@ void drawTransportIcons(GlassySurface &surf, const Player &player,
       }
     }
   }
-
-  // Lyrics toggle icon (3 crisp horizontal bars)
-  drawCircleHover(ui.btnLyricsMini, player.view == VIEW_LYRICS);
-  {
-    int cx = ui.btnLyricsMini.x + ui.btnLyricsMini.w / 2;
-    int cy = ui.btnLyricsMini.y + ui.btnLyricsMini.h / 2;
-    int col = (player.view == VIEW_LYRICS)
-                  ? acc
-                  : (ui.btnLyricsMini.contains(mx, my) ? white : muted);
-    setCanvasAlpha(235);
-    drawThickLine({cx - 8, cy - 5}, {cx + 8, cy - 5}, col);
-    drawThickLine({cx - 8, cy}, {cx + 5, cy}, col);
-    drawThickLine({cx - 8, cy + 5}, {cx + 2, cy + 5}, col);
-  }
   setCanvasAlpha(255);
 }
 
 void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
-                 const std::vector<LyricDisplayItem> &lyrics, float dt) {
+                 float dt) {
   int mx = mousex(), my = mousey();
   bool lDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
 
-  // Update smooth exponential springs (interruptible, dt-driven)
+  // Handle natural track end according to Repeat / Shuffle mode
+  if (audio::finished() && !player.draggingSeek) {
+    if (!player.endHandled) {
+      player.endHandled = true;
+      if (player.repeat == REPEAT_ONE) {
+        audio::restart();
+        resetContourCanvas(player);
+        player.endHandled = false;
+      } else if (player.repeat == REPEAT_ALL || player.shuffle ||
+                 player.playlistIndex + 1 < player.playlist.size()) {
+        playNextTrack(player, false);
+      }
+    }
+  } else if (audio::playing()) {
+    player.endHandled = false;
+  }
+
+  // Smooth dt-driven exponential springs (natural motion at 60 FPS)
   player.elapsed += dt;
-  float themeAlpha = 1.0f - std::exp(-5.0f * dt);
-  lerpTheme(player.currentTheme, player.targetTheme, themeAlpha);
+  lerpTheme(player.currentTheme, player.targetTheme,
+            1.0f - std::exp(-5.0f * dt));
 
   bool isPlaying = audio::playing();
   float targetCoverScale = isPlaying ? 1.0f : 0.95f;
@@ -954,15 +1034,8 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
   float targetVinylSpeed = isPlaying ? 52.0f : 0.0f;
   player.vinylSpeed +=
       (targetVinylSpeed - player.vinylSpeed) * (1.0f - std::exp(-6.5f * dt));
-  player.vinylAngle = std::fmod(player.vinylAngle + player.vinylSpeed * dt, 360.0f);
-
-  float targetPillX = (player.view == VIEW_STUDIO)
-                          ? float(ui.tabStudio.x)
-                          : (player.view == VIEW_COMPARE
-                                 ? float(ui.tabCompare.x)
-                                 : float(ui.tabLyrics.x));
-  player.modePillX +=
-      (targetPillX - player.modePillX) * (1.0f - std::exp(-16.0f * dt));
+  player.vinylAngle =
+      std::fmod(player.vinylAngle + player.vinylSpeed * dt, 360.0f);
 
   float targetScrubHov =
       (ui.scrubberHit.contains(mx, my) || player.draggingSeek) ? 1.0f : 0.0f;
@@ -974,7 +1047,6 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
   player.volHover +=
       (targetVolHov - player.volHover) * (1.0f - std::exp(-16.0f * dt));
 
-  // Audio spectrum smoothing
   auto rawSpec = audio::spectrum();
   float bassEnergy = 0.0f;
   float attack = 1.0f - std::exp(-22.0f * dt);
@@ -993,7 +1065,6 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
   }
   bassEnergy /= 5.0f;
 
-  // Timing & progress
   float dur = audio::duration();
   float sec = player.draggingSeek && dur > 0.0f
                   ? player.dragSeekFraction * dur
@@ -1001,30 +1072,15 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
   float progress = std::max(
       0.0f, std::min(1.0f, sec / (dur > 0.0f ? dur : 180.0f)));
 
-  // GlassyFlow lyric scroll spring
-  int activeLyric = findActiveLyric(lyrics, sec);
-  const int lyricSpacing = 58;
-  float targetScrollY = float(activeLyric * lyricSpacing);
-  if (!player.lyricScrollInit) {
-    player.lyricScrollY = targetScrollY;
-    player.lyricScrollInit = true;
-  } else {
-    player.lyricScrollY +=
-        (targetScrollY - player.lyricScrollY) * (1.0f - std::exp(-9.0f * dt));
-  }
-
   const ThemeColors &theme = player.currentTheme;
   Pixel accPx = toPixel(theme.accent);
   Pixel acc2Px = toPixel(theme.accent2);
 
-  // LAYER 0 + LAYER 1: Dynamic ambient shader + dark contrast overlay + frosted grid
-  Rect coverHint = (player.view == VIEW_COMPARE) ? ui.compareLeft
-                                                 : Rect{80, 108, 256, 256};
-  surf.renderAmbientBackground(theme, player.elapsed, bassEnergy, &player.cover,
-                               coverHint);
+  // ALGORITMO DEL PINTOR: Fondo dinámico -> Paneles de vidrio -> Vinilo/Portada -> Primitivas -> Controles
+  surf.renderBackdropAndGlass(theme, player.elapsed, bassEnergy, &player.cover,
+                              player.coverVersion, Rect{80, 108, 256, 256});
 
-  // LAYER 4 (Top Custom Integrated Bar)
-  // Brand wave emblem
+  // Top bar emblem + Abrir pill + wide translucent status pill
   bindCanvas(surf.pixels.data(), width, height);
   setCanvasAlpha(245);
   int brandBarH[4] = {10, 18, 14, 8};
@@ -1038,15 +1094,13 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
   }
   setCanvasAlpha(255);
 
-  // Open pill button
   {
     bool hov = ui.btnOpen.contains(mx, my);
     Rect r = ui.btnOpen;
     if (hov && lDown)
       r = {r.x + 2, r.y + 1, r.w - 4, r.h - 2};
-    surf.drawRoundedFill(r, 18, accPx[0], accPx[1], accPx[2], hov ? 85 : 52);
+    surf.drawRoundedFill(r, 18, accPx[0], accPx[1], accPx[2], hov ? 88 : 54);
     surf.drawRoundedBorder(r, 18, 255, 255, 255, hov ? 95 : 52);
-    // Small "+" icon drawn with Bresenham
     bindCanvas(surf.pixels.data(), width, height);
     setCanvasAlpha(245);
     int ix = r.x + 20, iy = r.y + r.h / 2;
@@ -1055,204 +1109,60 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
     setCanvasAlpha(255);
   }
 
-  // Center Glassy Pill Bar
   {
     bool hov = ui.topPill.contains(mx, my);
     surf.drawRoundedFill(ui.topPill, 18, 255, 255, 255, hov ? 32 : 20);
     surf.drawRoundedBorder(ui.topPill, 18, 255, 255, 255, hov ? 78 : 38);
-    // Live status dot
     surf.drawSoftCircle(float(ui.topPill.x + 20),
-                        float(ui.topPill.y + ui.topPill.h / 2), 4.2f,
-                        accPx[0], accPx[1], accPx[2],
-                        audio::playing() ? 245 : 140);
+                        float(ui.topPill.y + ui.topPill.h / 2), 4.2f, accPx[0],
+                        accPx[1], accPx[2], audio::playing() ? 245 : 140);
   }
 
-  // Right Segmented Mode Switcher Pill
-  {
-    surf.drawRoundedFill(ui.modeBar, 19, 14, 18, 28, 128);
-    surf.drawRoundedBorder(ui.modeBar, 19, 255, 255, 255, 36);
-    Rect activePill = {(int)round(player.modePillX), ui.tabStudio.y,
-                       ui.tabStudio.w, ui.tabStudio.h};
-    surf.drawRoundedFill(activePill, 15, accPx[0], accPx[1], accPx[2], 78);
-    surf.drawRoundedBorder(activePill, 15, 255, 255, 255, 76);
-  }
-
-  // LAYER 2 & LAYER 3: Main Glass Panels & Content
-  GlassStyle panelStyle;
-  panelStyle.radius = 16;
-  panelStyle.frostAlpha = 18;
-  panelStyle.darkAlpha = 104;
-  panelStyle.borderTopAlpha = 48;
-  panelStyle.borderBottomAlpha = 18;
-  panelStyle.shadowOffsetY = 8;
-  panelStyle.shadowSpread = 16;
-
-  GlassStyle accentPanel = panelStyle;
-  accentPanel.accentGlow = true;
-
-  if (player.view == VIEW_STUDIO || player.view == VIEW_LYRICS) {
-    surf.drawGlassPanel(ui.leftPanel, accentPanel, theme);
-    surf.drawGlassPanel(ui.rightPanel, panelStyle, theme);
-
-    // Left column: Spinning Vinyl + 0.95..1.00 Scaled Rounded Album Cover
-    drawVinylDisc(surf, {282, 230}, 108, player.vinylAngle, theme);
-    if (!player.cover.pixels.empty()) {
-      surf.drawRoundedImage(player.cover.pixels, Cover::size, {202, 230},
-                            0.82 * double(player.coverScale), 16, true);
-    } else {
-      drawEmptyArtwork(surf, {202, 230}, 246, double(player.coverScale),
-                       player.elapsed, theme);
-    }
-
-    if (player.view == VIEW_STUDIO) {
-      // Extracted Spotify-style dynamic 4-color palette swatches
-      ColorF swatches[4] = {theme.c0, theme.c1, theme.c2, theme.c3};
-      for (int i = 0; i < 4; ++i) {
-        Pixel sp = toPixel(swatches[i]);
-        float sx = 64.0f + i * 28.0f;
-        surf.drawSoftCircle(sx, 480.0f, 9.0f, sp[0], sp[1], sp[2], 245);
-        bindCanvas(surf.pixels.data(), width, height);
-        setCanvasAlpha(110);
-        midpointCircle({(int)sx, 480}, 9, COLOR(255, 255, 255));
-        setCanvasAlpha(255);
-      }
-
-      // Subtle glass badge summarizing active geometric pipeline
-      surf.drawRoundedFill({52, 514, 376, 54}, 12, 10, 14, 22, 84);
-      surf.drawRoundedBorder({52, 514, 376, 54}, 12, 255, 255, 255, 24);
-
-      // Right column: Progressive Contours + Laser Pulse + Spectrum + Mirrored DDA Wave
-      drawProgressiveContours(surf, player, ui.studioContour, progress, theme);
-
-      // Thin reconstruction progress meter inside telemetry area
-      Rect recTrack = {824, 162, 404, 6};
-      surf.drawRoundedFill(recTrack, 3, 255, 255, 255, 28);
-      int fillW = (int)round(recTrack.w * progress);
-      if (fillW > 0)
-        surf.drawRoundedFill({recTrack.x, recTrack.y, fillW, recTrack.h}, 3,
-                             accPx[0], accPx[1], accPx[2], 235);
-
-      drawSpectrumBars(surf, ui.studioSpectrum, player, theme);
-
-      // Subtle inner surface for mirrored waveform
-      surf.drawRoundedFill(ui.studioWave, 12, 8, 12, 20, 102);
-      surf.drawRoundedBorder(ui.studioWave, 12, 255, 255, 255, 26);
-      drawMirroredWaveform(surf, ui.studioWave, player.elapsed, theme);
-    } else {
-      // VIEW_LYRICS: compact mirrored wave in left column + GlassyFlow blurred lyrics on right
-      surf.drawRoundedFill(ui.lyricsWave, 12, 8, 12, 20, 102);
-      surf.drawRoundedBorder(ui.lyricsWave, 12, 255, 255, 255, 26);
-      drawMirroredWaveform(surf, ui.lyricsWave, player.elapsed, theme);
-
-      // Render inactive blurred GlassyFlow lyrics directly into pixel buffer
-      int baseY = ui.lyricsViewport.y + ui.lyricsViewport.h / 2 - 26;
-      for (size_t i = 0; i < lyrics.size(); ++i) {
-        int ly = baseY + int(i) * lyricSpacing - (int)round(player.lyricScrollY);
-        Rect lineRect = {ui.lyricsViewport.x + 12, ly,
-                         ui.lyricsViewport.w - 24, 52};
-        if (lineRect.y + lineRect.h <= ui.lyricsViewport.y ||
-            lineRect.y >= ui.lyricsViewport.y + ui.lyricsViewport.h)
-          continue;
-
-        int dist = std::abs((int)i - activeLyric);
-        bool isHovered = ((int)i == player.hoveredLyric);
-        if (isHovered && dist > 0) {
-          surf.drawRoundedFill({lineRect.x - 10, lineRect.y + 4,
-                                lineRect.w + 16, 42},
-                               10, 255, 255, 255, 22);
-        }
-        if (dist == 0) {
-          // Subtle Apple-Music-style ambient glow behind active lyric
-          surf.drawRoundedFill({lineRect.x - 10, lineRect.y + 4,
-                                lineRect.w + 12, 44},
-                               12, accPx[0], accPx[1], accPx[2], 18);
-          continue; // Drawn sharp with ClearType in text overlay
-        }
-        if (isHovered)
-          continue; // Unblurred on hover, drawn crisp in text overlay
-
-        int blurRad = std::min(4, dist);
-        float opacity = std::max(0.18f, 0.48f - float(dist) * 0.08f);
-        if (lyrics[i].backgroundVocal)
-          opacity *= 0.78f;
-        Pixel lineCol = lyrics[i].backgroundVocal
-                            ? toPixel(theme.textSecondary)
-                            : Pixel{{245, 248, 255}};
-        HFONT bf = lyrics[i].backgroundVocal ? surf.fonts.lyricBlurSub
-                                             : surf.fonts.lyricBlurInactive;
-        Rect indented = lineRect;
-        if (lyrics[i].backgroundVocal) {
-          indented.x += 22;
-          indented.w -= 22;
-        }
-        surf.drawBlurredText(bf, lyrics[i].text, indented, ui.lyricsViewport,
-                             lineCol, opacity, blurRad);
-      }
-    }
-  } else {
-    // VIEW_COMPARE (Key V): Full-width side-by-side Original vs Progressive Contours
-    surf.drawGlassPanel(ui.fullPanel, panelStyle, theme);
-
-    if (!player.cover.pixels.empty()) {
-      surf.drawRoundedImage(
-          player.cover.pixels, Cover::size,
-          {ui.compareLeft.x + ui.compareLeft.w / 2,
-           ui.compareLeft.y + ui.compareLeft.h / 2},
-          (double(ui.compareLeft.w) / double(Cover::size)) *
-              double(player.coverScale),
-          14, true);
-    } else {
-      drawEmptyArtwork(surf,
-                       {ui.compareLeft.x + ui.compareLeft.w / 2,
-                        ui.compareLeft.y + ui.compareLeft.h / 2},
-                       ui.compareLeft.w, double(player.coverScale),
-                       player.elapsed, theme);
-    }
-
-    // Center rotating vinyl hub + palette swatches
-    drawVinylDisc(surf, {640, 152}, 52, player.vinylAngle, theme);
-    ColorF swatches[4] = {theme.c0, theme.c1, theme.c2, theme.c3};
-    for (int i = 0; i < 4; ++i) {
-      Pixel sp = toPixel(swatches[i]);
-      float sx = 598.0f + i * 28.0f;
-      surf.drawSoftCircle(sx, 314.0f, 8.5f, sp[0], sp[1], sp[2], 245);
-      bindCanvas(surf.pixels.data(), width, height);
-      setCanvasAlpha(110);
-      midpointCircle({(int)sx, 314}, 8, COLOR(255, 255, 255));
-      setCanvasAlpha(255);
-    }
-
-    drawProgressiveContours(surf, player, ui.compareRight, progress, theme);
-
-    // Bottom split reactive visualizer
-    surf.drawRoundedFill(ui.compareWave, 12, 8, 12, 20, 102);
-    surf.drawRoundedBorder(ui.compareWave, 12, 255, 255, 255, 26);
-    drawMirroredWaveform(surf, ui.compareWave, player.elapsed, theme);
-
-    surf.drawRoundedFill(ui.compareSpectrum, 12, 8, 12, 20, 102);
-    surf.drawRoundedBorder(ui.compareSpectrum, 12, 255, 255, 255, 26);
-    drawSpectrumBars(surf, {ui.compareSpectrum.x + 12, ui.compareSpectrum.y + 16,
-                            ui.compareSpectrum.w - 24,
-                            ui.compareSpectrum.h - 24},
-                     player, theme);
-  }
-
-  // LAYER 4: Floating Denser Frosted Glass Player Bar
-  GlassStyle barStyle;
-  barStyle.radius = 20;
-  barStyle.frostAlpha = 20;
-  barStyle.darkAlpha = 148;
-  barStyle.borderTopAlpha = 56;
-  barStyle.borderBottomAlpha = 22;
-  barStyle.shadowOffsetY = 8;
-  barStyle.shadowSpread = 16;
-  barStyle.accentGlow = true;
-  surf.drawGlassPanel(ui.playerBar, barStyle, theme);
-
-  // Mini cover thumbnail (concentric radius 10 inside bar radius 20)
+  // Left Glass Panel content: Spinning Vinyl + Cached Scaled Cover + Swatches
+  drawVinylDisc(surf, {282, 230}, 108, player.vinylAngle, theme);
   if (!player.cover.pixels.empty()) {
-    surf.drawRoundedImage(player.cover.pixels, Cover::size, {73, 658},
-                          54.0 / double(Cover::size), 10, false);
+    surf.drawRoundedImageCached(player.cover.pixels, Cover::size,
+                                player.coverVersion, {202, 230},
+                                0.82 * double(player.coverScale), 16, true);
+  } else {
+    drawEmptyArtwork(surf, {202, 230}, 246, double(player.coverScale),
+                     player.elapsed, theme);
+  }
+
+  ColorF swatches[4] = {theme.c0, theme.c1, theme.c2, theme.c3};
+  for (int i = 0; i < 4; ++i) {
+    Pixel sp = toPixel(swatches[i]);
+    float sx = 64.0f + i * 28.0f;
+    surf.drawSoftCircle(sx, 476.0f, 9.0f, sp[0], sp[1], sp[2], 245);
+    bindCanvas(surf.pixels.data(), width, height);
+    setCanvasAlpha(110);
+    midpointCircle({(int)sx, 476}, 9, COLOR(255, 255, 255));
+    setCanvasAlpha(255);
+  }
+
+  surf.drawRoundedFill({52, 512, 376, 56}, 12, 10, 14, 22, 86);
+  surf.drawRoundedBorder({52, 512, 376, 56}, 12, 255, 255, 255, 26);
+
+  // Right Glass Panel content: Progressive Contours + Bars + Mirrored DDA Wave
+  drawProgressiveContours(surf, player, ui.studioContour, progress, theme);
+
+  Rect recTrack = {824, 162, 404, 6};
+  surf.drawRoundedFill(recTrack, 3, 255, 255, 255, 28);
+  int recFillW = (int)round(recTrack.w * progress);
+  if (recFillW > 0)
+    surf.drawRoundedFill({recTrack.x, recTrack.y, recFillW, recTrack.h}, 3,
+                         accPx[0], accPx[1], accPx[2], 235);
+
+  drawSpectrumBars(surf, ui.studioSpectrum, player, theme);
+
+  surf.drawRoundedFill(ui.studioWave, 12, 8, 12, 20, 102);
+  surf.drawRoundedBorder(ui.studioWave, 12, 255, 255, 255, 26);
+  drawMirroredWaveform(surf, ui.studioWave, player.elapsed, theme);
+
+  // Bottom Floating Player Bar content: Mini cover, 5 transport buttons, Scrubber, Volume
+  if (!player.cover.pixels.empty()) {
+    surf.drawRoundedImageMini(player.cover.pixels, Cover::size,
+                              player.coverVersion, {73, 658}, 54, 10);
   } else {
     surf.drawRoundedFill({46, 631, 54, 54}, 10, accPx[0], accPx[1], accPx[2],
                          48);
@@ -1264,20 +1174,17 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
     setCanvasAlpha(255);
   }
 
-  // Transport icons
   drawTransportIcons(surf, player, ui, mx, my, lDown, theme);
 
-  // Interactive Scrubber (thickens smoothly 4px -> 7px + glowing thumb on hover)
   {
     int trackH = (int)round(4.0f + 3.0f * player.scrubHover);
     int trackY = 684 - trackH / 2;
     surf.drawRoundedFill({450, trackY, 380, trackH}, trackH / 2 + 1, 255, 255,
                          255, 42);
     int fillW = (int)round(380.0f * progress);
-    if (fillW > 0) {
+    if (fillW > 0)
       surf.drawRoundedFill({450, trackY, fillW, trackH}, trackH / 2 + 1,
                            accPx[0], accPx[1], accPx[2], 245);
-    }
     float thumbR = 3.5f + 3.0f * player.scrubHover;
     if (fillW > 0 || player.scrubHover > 0.05f) {
       float tx = 450.0f + float(fillW);
@@ -1288,187 +1195,105 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
     }
   }
 
-  // Interactive Volume Slider (thickens 4px -> 7px + thumb)
   {
     int vol = audio::volume();
     int vH = (int)round(4.0f + 3.0f * player.volHover);
     int vY = 658 - vH / 2;
-    surf.drawRoundedFill({1002, vY, 104, vH}, vH / 2 + 1, 255, 255, 255, 42);
+    surf.drawRoundedFill({1028, vY, 104, vH}, vH / 2 + 1, 255, 255, 255, 42);
     int vW = (int)round(104.0f * vol / 100.0f);
     if (vW > 0)
-      surf.drawRoundedFill({1002, vY, vW, vH}, vH / 2 + 1, acc2Px[0], acc2Px[1],
+      surf.drawRoundedFill({1028, vY, vW, vH}, vH / 2 + 1, acc2Px[0], acc2Px[1],
                            acc2Px[2], 245);
     float thumbR = 4.5f + 2.0f * player.volHover;
-    surf.drawSoftCircle(1002.0f + float(vW), 658.0f, thumbR, 255, 255, 255,
+    surf.drawSoftCircle(1028.0f + float(vW), 658.0f, thumbR, 255, 255, 255,
                         255);
   }
 
-  // Present composited 32-bit surface + crisp anti-aliased Unicode text to WinBGIm
-  // Ensure accent text meets high contrast over dark frosted glass
+  // High-contrast typography (strictly syllabus techniques on screen)
   ColorF brightAccent = {std::min(255.0f, theme.accent.r * 0.78f + 62.0f),
                          std::min(255.0f, theme.accent.g * 0.78f + 62.0f),
                          std::min(255.0f, theme.accent.b * 0.78f + 62.0f)};
   COLORREF whiteRef = RGB(255, 255, 255);
   COLORREF secRef = toColorRef(theme.textSecondary);
   COLORREF accRef = toColorRef(brightAccent);
-  double pct = progress * 100.0;
+
   char pctRaw[32];
-  std::snprintf(pctRaw, sizeof(pctRaw), "%.1f%%", pct);
+  std::snprintf(pctRaw, sizeof(pctRaw), "%.1f%%", progress * 100.0);
   std::wstring pctBuf = asciiToWide(pctRaw);
   std::wstring segInfo =
       formatWithCommas(player.drawnSegments) + L" / " +
-      formatWithCommas(player.cover.segments.size()) + L" trazos";
+      formatWithCommas(player.cover.segments.size()) + L" líneas";
   char volRaw[16];
   std::snprintf(volRaw, sizeof(volRaw), "%3d%%", audio::volume());
   std::wstring volBuf = asciiToWide(volRaw);
+  std::wstring statusText = buildStatusLine(player);
 
   surf.presentToBgi([&](HDC hdc) {
-    // Top bar typography
     surf.drawText(hdc, surf.fonts.brand, L"AudioWave", {60, 18, 114, 32},
                   whiteRef, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     surf.drawText(hdc, surf.fonts.bodyBold, L"Abrir",
                   {ui.btnOpen.x + 28, ui.btnOpen.y, ui.btnOpen.w - 34,
                    ui.btnOpen.h},
                   whiteRef, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    surf.drawText(hdc, surf.fonts.body, player.statusText,
+    surf.drawText(hdc, surf.fonts.body, statusText,
                   {ui.topPill.x + 34, ui.topPill.y, ui.topPill.w - 48,
                    ui.topPill.h},
                   secRef,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    surf.drawText(hdc, surf.fonts.bodyBold, L"Estudio", ui.tabStudio,
-                  player.view == VIEW_STUDIO ? whiteRef : secRef,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    surf.drawText(hdc, surf.fonts.bodyBold, L"Comparar (V)", ui.tabCompare,
-                  player.view == VIEW_COMPARE ? whiteRef : secRef,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    surf.drawText(hdc, surf.fonts.bodyBold, L"Letras (L)", ui.tabLyrics,
-                  player.view == VIEW_LYRICS ? whiteRef : secRef,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    // Left panel metadata + syllabus summary
+    surf.drawText(hdc, surf.fonts.titleLarge, player.title, {52, 378, 376, 30},
+                  whiteRef,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    surf.drawText(hdc, surf.fonts.body, player.artist, {52, 410, 376, 22},
+                  secRef,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    surf.drawText(hdc, surf.fonts.caption, L"Paleta dinámica de la portada",
+                  {178, 466, 240, 20}, secRef,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    surf.drawText(hdc, surf.fonts.bodyBold,
+                  L"Transformaciones 2D (Matrices 3×3)", {66, 518, 348, 20},
+                  whiteRef, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    surf.drawText(
+        hdc, surf.fonts.caption,
+        L"Rotación pivote · Escalamiento punto fijo · Pintor",
+        {66, 540, 348, 20}, secRef,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    if (player.view == VIEW_STUDIO || player.view == VIEW_LYRICS) {
-      // Left showcase metadata
-      surf.drawText(hdc, surf.fonts.titleLarge, player.title,
-                    {52, 378, 376, 30}, whiteRef,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-      surf.drawText(hdc, surf.fonts.body, player.artist, {52, 410, 376, 22},
-                    secRef,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-      if (player.view == VIEW_STUDIO) {
-        surf.drawText(hdc, surf.fonts.caption, L"Paleta dinámica de portada",
-                      {178, 470, 240, 20}, secRef,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        surf.drawText(hdc, surf.fonts.bodyBold,
-                      L"Matrices 3×3 y primitivas activas",
-                      {66, 520, 348, 20}, whiteRef,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        surf.drawText(hdc, surf.fonts.caption,
-                      L"Vinilo: rotacionPivote · Portada: escalamientoPuntoFijo",
-                      {66, 541, 348, 20}, secRef,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        // Right column telemetry
-        surf.drawText(hdc, surf.fonts.heading, L"Reconstrucción progresiva",
-                      {824, 88, 404, 24}, whiteRef,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        surf.drawText(hdc, surf.fonts.tabularBig, pctBuf, {824, 114, 150, 34},
-                      accRef, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        surf.drawText(hdc, surf.fonts.tabular, segInfo, {980, 124, 248, 22},
-                      secRef, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        surf.drawText(hdc, surf.fonts.caption,
-                      L"Gauss 3×3 · Sobel RGB · NMS · Histéresis · Bresenham",
-                      {824, 174, 404, 20}, secRef,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        surf.drawText(hdc, surf.fonts.caption,
-                      L"Espectro reactivo (28 bandas · Scan Line)",
-                      {824, 194, 404, 18}, secRef,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        surf.drawText(hdc, surf.fonts.caption,
-                      L"Señal PCM en tiempo real · DDA + Reflexión RefX",
-                      {510, 418, 420, 20}, secRef,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        if (player.cover.segments.empty()) {
-          surf.drawText(hdc, surf.fonts.body, L"Abre una canción con portada",
-                        ui.studioContour, secRef,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-      } else {
-        // VIEW_LYRICS: sharp active line + unblurred hovered line + caption
-        surf.drawText(hdc, surf.fonts.caption,
-                      L"Señal PCM · DDA + RefX", {64, 464, 260, 18}, secRef,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        int baseY = ui.lyricsViewport.y + ui.lyricsViewport.h / 2 - 26;
-        for (size_t i = 0; i < lyrics.size(); ++i) {
-          int ly =
-              baseY + int(i) * lyricSpacing - (int)round(player.lyricScrollY);
-          Rect lineRect = {ui.lyricsViewport.x + 12, ly,
-                           ui.lyricsViewport.w - 24, 52};
-          if (lineRect.y < ui.lyricsViewport.y - 4 ||
-              lineRect.y + lineRect.h >
-                  ui.lyricsViewport.y + ui.lyricsViewport.h + 4)
-            continue;
-          if ((int)i == activeLyric) {
-            Rect indented = lineRect;
-            if (lyrics[i].backgroundVocal) {
-              indented.x += 22;
-              indented.w -= 22;
-            }
-            surf.drawText(hdc,
-                          lyrics[i].backgroundVocal ? surf.fonts.lyricInactive
-                                                    : surf.fonts.lyricActive,
-                          lyrics[i].text, indented, whiteRef,
-                          DT_LEFT | DT_VCENTER | DT_SINGLELINE |
-                              DT_END_ELLIPSIS);
-          } else if ((int)i == player.hoveredLyric) {
-            Rect indented = lineRect;
-            if (lyrics[i].backgroundVocal) {
-              indented.x += 22;
-              indented.w -= 22;
-            }
-            surf.drawText(hdc,
-                          lyrics[i].backgroundVocal ? surf.fonts.lyricSub
-                                                    : surf.fonts.lyricInactive,
-                          lyrics[i].text, indented, RGB(236, 240, 248),
-                          DT_LEFT | DT_VCENTER | DT_SINGLELINE |
-                              DT_END_ELLIPSIS);
-          }
-        }
-        std::wstring lyricHint =
-            player.cover.lyrics.empty()
-                ? L"GlassyFlow · Coloca <cancion>.lrc junto al audio para letras sincronizadas · Clic para saltar"
-                : L"GlassyFlow (.lrc) · Pasa el cursor para enfocar y haz clic para saltar al instante";
-        surf.drawText(hdc, surf.fonts.caption, lyricHint,
-                      {506, 566, 712, 22}, secRef,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-      }
-    } else {
-      // VIEW_COMPARE labels (generous spacing below 276x276 covers, zero clipping)
-      surf.drawText(hdc, surf.fonts.bodyBold, L"Portada original",
-                    {ui.compareLeft.x - 20, 374, ui.compareLeft.w + 40, 22},
-                    whiteRef, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-      surf.drawText(hdc, surf.fonts.bodyBold, L"Contornos (Sobel + Bresenham)",
-                    {ui.compareRight.x - 40, 374, ui.compareRight.w + 80, 22},
-                    whiteRef, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-      surf.drawText(hdc, surf.fonts.tabularBig, pctBuf, {480, 220, 320, 34},
-                    accRef, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-      surf.drawText(hdc, surf.fonts.tabular, segInfo, {480, 256, 320, 22},
-                    secRef, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-      surf.drawText(hdc, surf.fonts.bodyBold, player.title, {480, 340, 320, 22},
-                    whiteRef,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-      surf.drawText(hdc, surf.fonts.caption, player.artist, {480, 364, 320, 20},
-                    secRef,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-      surf.drawText(hdc, surf.fonts.caption,
-                    L"Onda PCM · DDA + Reflexión RefX", {68, 422, 300, 18},
-                    secRef, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-      surf.drawText(hdc, surf.fonts.caption, L"Espectro reactivo · Scan Line",
-                    {800, 422, 280, 18}, secRef,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // Right panel telemetry (strictly syllabus concepts)
+    surf.drawText(hdc, surf.fonts.heading, L"Trazado progresivo de contornos",
+                  {824, 88, 404, 24}, whiteRef,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    surf.drawText(hdc, surf.fonts.tabularBig, pctBuf, {824, 114, 150, 34},
+                  accRef, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    surf.drawText(hdc, surf.fonts.tabular, segInfo, {980, 124, 248, 22},
+                  secRef, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    surf.drawText(hdc, surf.fonts.caption,
+                  L"Algoritmo de Bresenham · Circunferencia Punto Medio",
+                  {824, 174, 404, 20}, secRef,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    surf.drawText(hdc, surf.fonts.caption,
+                  L"Barras reactivas · Relleno de polígonos (Scan Line)",
+                  {824, 194, 404, 18}, secRef,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    surf.drawText(
+        hdc, surf.fonts.caption,
+        L"Onda de audio · Algoritmo DDA + Reflexión 2D (Matrices 3×3)",
+        {510, 418, 520, 20}, secRef, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (player.cover.segments.empty()) {
+      surf.drawText(hdc, surf.fonts.body, L"Abre una canción con portada",
+                    ui.studioContour, secRef,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Bottom Floating Player Bar Typography
+    // Repeat-One "1" badge inside repeat loop
+    if (player.repeat == REPEAT_ONE) {
+      surf.drawText(hdc, surf.fonts.badgeSmall, L"1",
+                    {ui.btnRepeat.x + 13, ui.btnRepeat.y + 13, 14, 14}, accRef,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // Bottom floating player bar typography
     surf.drawText(hdc, surf.fonts.bodyBold, player.title, {114, 634, 248, 22},
                   whiteRef,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1487,18 +1312,22 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     surf.drawText(hdc, surf.fonts.bodyBold, L"+", ui.btnVolPlus, secRef,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    surf.drawText(hdc, surf.fonts.tabular, volBuf, {1148, 648, 42, 20}, secRef,
+    surf.drawText(hdc, surf.fonts.tabular, volBuf, {1176, 648, 52, 20}, secRef,
                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
   });
 }
 }
 
 int main() {
+  std::srand((unsigned)std::time(nullptr));
   if (!audio::initialize()) {
     MessageBoxA(nullptr, "No se pudo iniciar el dispositivo de audio.",
                 "AudioWave", MB_ICONERROR);
     return 1;
   }
+
+  // 1 ms Windows multimedia timer precision for smooth 60 FPS frame pacing
+  timeBeginPeriod(1);
 
   int screenW = GetSystemMetrics(SM_CXSCREEN);
   int screenH = GetSystemMetrics(SM_CYSCREEN);
@@ -1510,50 +1339,73 @@ int main() {
   GlassySurface surface;
   surface.init();
   LayoutRects ui;
-  Player player;
 
+  // Pre-bake static 1280x720 glass panels, shadows & specular edges once!
+  GlassStyle leftStyle;
+  leftStyle.radius = 16;
+  leftStyle.frostAlpha = 18;
+  leftStyle.darkAlpha = 104;
+  leftStyle.borderTopAlpha = 48;
+  leftStyle.borderBottomAlpha = 18;
+  leftStyle.shadowOffsetY = 8;
+  leftStyle.shadowSpread = 16;
+  leftStyle.accentGlow = true;
+
+  GlassStyle rightStyle = leftStyle;
+  rightStyle.accentGlow = false;
+
+  GlassStyle barStyle;
+  barStyle.radius = 20;
+  barStyle.frostAlpha = 20;
+  barStyle.darkAlpha = 148;
+  barStyle.borderTopAlpha = 56;
+  barStyle.borderBottomAlpha = 22;
+  barStyle.shadowOffsetY = 8;
+  barStyle.shadowSpread = 16;
+  barStyle.accentGlow = true;
+
+  surface.bakeStaticLayout({{ui.leftPanel, leftStyle},
+                            {ui.rightPanel, rightStyle},
+                            {ui.playerBar, barStyle}});
+
+  Player player;
   int count = 0;
   wchar_t **args = CommandLineToArgvW(GetCommandLineW(), &count);
-  if (args && count > 1)
-    openTrack(player, args[1]);
+  if (args && count > 1) {
+    std::vector<std::wstring> initial;
+    for (int i = 1; i < count; ++i)
+      initial.emplace_back(args[i]);
+    openDroppedList(player, initial);
+  }
   if (args)
     LocalFree(args);
 
-  LARGE_INTEGER freq = {}, lastTick = {};
-  QueryPerformanceFrequency(&freq);
-  QueryPerformanceCounter(&lastTick);
+  using Clock = std::chrono::high_resolution_clock;
+  auto lastTick = Clock::now();
 
   while (!windowClosing.load(std::memory_order_acquire) &&
          handleKeyboard(player)) {
-    LARGE_INTEGER now = {};
-    QueryPerformanceCounter(&now);
-    float dt = (freq.QuadPart > 0)
-                   ? float(double(now.QuadPart - lastTick.QuadPart) /
-                           double(freq.QuadPart))
-                   : 0.016f;
-    lastTick = now;
+    auto frameStart = Clock::now();
+    float dt = std::chrono::duration<float>(frameStart - lastTick).count();
+    lastTick = frameStart;
     dt = std::max(0.001f, std::min(dt, 0.05f));
 
-    std::wstring dropped = takeDroppedFile();
+    auto dropped = takeDroppedFiles();
     if (!dropped.empty())
-      openTrack(player, dropped);
+      openDroppedList(player, dropped);
     int wheel = pendingWheel.exchange(0, std::memory_order_relaxed);
     if (wheel != 0)
       audio::setVolume(audio::volume() + wheel);
 
-    auto lyrics = buildDisplayLyrics(player);
-    handleMouse(player, ui, lyrics);
-    renderFrame(surface, player, ui, lyrics, dt);
+    handleMouse(player, ui);
+    renderFrame(surface, player, ui, dt);
 
-    LARGE_INTEGER after = {};
-    QueryPerformanceCounter(&after);
-    double elapsedMs = (freq.QuadPart > 0)
-                           ? double(after.QuadPart - now.QuadPart) * 1000.0 /
-                                 double(freq.QuadPart)
-                           : 0.0;
-    int sleepMs = int(16.0 - elapsedMs);
-    if (sleepMs > 1)
-      delay(sleepMs);
+    auto frameEnd = Clock::now();
+    double elapsedMs =
+        std::chrono::duration<double, std::milli>(frameEnd - frameStart).count();
+    int sleepMs = int(16.6 - elapsedMs);
+    if (sleepMs >= 1)
+      Sleep((DWORD)sleepMs);
   }
 
   bindCanvas(nullptr, 0, 0);
@@ -1561,5 +1413,6 @@ int main() {
   surface.shutdown();
   audio::shutdown();
   closegraph();
+  timeEndPeriod(1);
   return 0;
 }

@@ -12,12 +12,6 @@ struct Segment {
   int color;
 };
 
-struct LyricLine {
-  float time;
-  std::wstring text;
-  bool backgroundVocal;
-};
-
 struct Cover {
   static const int size = 300;
   std::vector<Pixel> pixels;
@@ -26,7 +20,6 @@ struct Cover {
   bool hasPalette = false;
   std::wstring title;
   std::wstring artist;
-  std::vector<LyricLine> lyrics;
 };
 
 Cover loadCover(const std::wstring &track);
