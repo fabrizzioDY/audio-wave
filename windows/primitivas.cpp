@@ -1,3 +1,4 @@
+#define _USE_MATH_DEFINES
 #include "primitivas.h"
 #include "libs/graphics.h"
 
@@ -23,8 +24,8 @@ Matrix3 multiply(const Matrix3 &a, const Matrix3 &b) {
 
 Point transform(const Matrix3 &matrix, double x, double y) {
   const auto &m = matrix.values;
-  return {int(std::lround(m[0][0] * x + m[0][1] * y + m[0][2])),
-          int(std::lround(m[1][0] * x + m[1][1] * y + m[1][2]))};
+  return {(int)round(m[0][0] * x + m[0][1] * y + m[0][2]),
+          (int)round(m[1][0] * x + m[1][1] * y + m[1][2])};
 }
 
 void dda(Point start, Point end, int color) {
@@ -39,7 +40,7 @@ void dda(Point start, Point end, int color) {
   for (int i = 0; i < steps; ++i) {
     x += stepX;
     y += stepY;
-    putpixel(std::lround(x), std::lround(y), color);
+    putpixel((int)round(x), (int)round(y), color);
   }
 }
 

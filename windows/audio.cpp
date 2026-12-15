@@ -13,14 +13,22 @@ ma_engine engine;
 std::unique_ptr<ma_sound> track;
 float length = 0;
 int volumePercent = 100;
-std::atomic<float> samples[sampleCount];
+std::atomic<int> samples[sampleCount];
 std::atomic<unsigned> cursor(0);
+
+void clearSamples() {
+  for (auto &sample : samples)
+    sample.store(0, std::memory_order_relaxed);
+  cursor.store(0, std::memory_order_release);
+}
 
 void capture(void *, float *frames, ma_uint64 count) {
   unsigned next = cursor.load(std::memory_order_relaxed);
   for (ma_uint64 i = 0; i < count; i += 8) {
     float sample = (frames[2 * i] + frames[2 * i + 1]) * 0.5f;
-    samples[next % sampleCount].store(sample, std::memory_order_relaxed);
+    sample = std::max(-1.0f, std::min(1.0f, sample));
+    samples[next % sampleCount].store(int(sample * 32767.0f),
+                                      std::memory_order_relaxed);
     ++next;
   }
   cursor.store(next, std::memory_order_release);
@@ -29,7 +37,8 @@ void capture(void *, float *frames, ma_uint64 count) {
 
 bool initialize() {
   for (auto &sample : samples)
-    std::atomic_init(&sample, 0.0f);
+    std::atomic_init(&sample, 0);
+  cursor.store(0, std::memory_order_release);
   ma_engine_config config = ma_engine_config_init();
   config.channels = 2;
   config.onProcess = capture;
@@ -64,6 +73,7 @@ bool open(const std::wstring &path) {
   if (track)
     ma_sound_uninit(track.get());
   track = std::move(next);
+  clearSamples();
   length = 0;
   ma_sound_get_length_in_seconds(track.get(), &length);
   return true;
@@ -83,6 +93,7 @@ void togglePlayback() {
 void restart() {
   if (!track)
     return;
+  clearSamples();
   ma_sound_seek_to_pcm_frame(track.get(), 0);
   ma_sound_start(track.get());
 }
@@ -90,9 +101,10 @@ void restart() {
 void seek(float fraction) {
   if (!track || length <= 0)
     return;
-  ma_sound_seek_to_second(track.get(),
-                          length * std::max(0.0f, std::min(fraction, 1.0f)));
-  if (ma_sound_at_end(track.get()))
+  float clamped = std::max(0.0f, std::min(fraction, 1.0f));
+  bool wasAtEnd = ma_sound_at_end(track.get()) != 0;
+  ma_sound_seek_to_second(track.get(), length * clamped);
+  if (wasAtEnd && clamped < 1.0f)
     ma_sound_start(track.get());
 }
 
@@ -118,10 +130,11 @@ int volume() { return volumePercent; }
 
 Waveform waveform() {
   Waveform result;
-  unsigned start = cursor.load(std::memory_order_acquire) % result.size();
-  for (unsigned i = 0; i < result.size(); ++i)
+  size_t start = cursor.load(std::memory_order_acquire) % result.size();
+  for (size_t i = 0; i < result.size(); ++i)
     result[i] =
-        samples[(start + i) % result.size()].load(std::memory_order_relaxed);
+        samples[(start + i) % result.size()].load(std::memory_order_relaxed) /
+        32767.0f;
   return result;
 }
 }

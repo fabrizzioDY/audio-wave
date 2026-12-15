@@ -1,26 +1,26 @@
 # AudioWave para Windows
 
-1. Usa MinGW con `g++` en el `PATH` y soporte para C++11 y x86 de 32 bits. El archivo `libs/libbgi.a` es de 32 bits, incluso si Windows es de 64 bits. Un compilador exclusivamente de 64 bits no sirve.
+1. Usa MinGW con `g++` y soporte para C++11 y x86 de 32 bits (`i686` / `mingw32`). El archivo `libs/libbgi.a` es de 32 bits, incluso si Windows es de 64 bits. Un compilador exclusivamente de 64 bits no sirve. `compilar.bat` detecta automáticamente `g++` de 32 bits en el `PATH` o en rutas comunes (`C:\MinGW`, `D:\MinGW`, `C:\msys64\mingw32`, Code::Blocks).
 2. Ejecuta `compilar.bat` y abre `AudioWave.exe`. No necesitas instalar las bibliotecas en MinGW ni descargarlas al compilar.
-3. Pulsa **O** o haz clic en **Abrir** y elige un MP3, WAV o FLAC. También puedes arrastrar la canción al icono de `AudioWave.exe`.
+3. Pulsa **O**, haz clic en **Abrir** o arrastra un MP3, WAV o FLAC directamente sobre la ventana de `AudioWave` (o sobre `AudioWave.exe`).
 
 ## Portadas
 
-Coloca `cover.jpg` o `cover.png` junto a la canción antes de abrirla. También se admiten `folder.jpg`, `folder.png`, `front.jpg`, `front.png` y `cover.bmp`.
+Las portadas incrustadas en archivos **MP3 (ID3v2)** y **FLAC** se extraen automáticamente sin dependencias externas. Si el audio no tiene portada incrustada (o usa otro contenedor), también se admiten `cover.jpg`, `cover.png`, `folder.jpg`, `folder.png`, `front.jpg`, `front.png` y `cover.bmp` junto a la canción.
 
-Para dar prioridad a la imagen incrustada en la canción, coloca una copia de confianza de `ffmpeg.exe` junto a `AudioWave.exe`. Es opcional y no está incluida. Si no se consigue extraer la imagen, se busca la portada local. El audio y la onda funcionan sin imagen.
+De forma opcional, si `ffmpeg.exe` está junto a `AudioWave.exe` o en el `PATH`, se utiliza como respaldo para otros formatos. El audio y la onda funcionan sin imagen.
 
 ## Controles
 
 | Acción | Control |
 | --- | --- |
-| Abrir canción | O o botón Abrir |
+| Abrir canción | O, botón Abrir o arrastrar archivo a la ventana |
 | Reproducir o pausar | Espacio o botón circular |
 | Volver al inicio | R |
 | Comparar la portada con sus contornos | V o botón Ver portada |
-| Ajustar volumen | +, -, flechas arriba/abajo o deslizador |
+| Ajustar volumen | +, -, flechas arriba/abajo, rueda del ratón o deslizador |
 | Cambiar posición | Clic sobre la barra de progreso |
-| Salir | Esc |
+| Salir | Esc o cerrar la ventana |
 
 ## Primitivas de `../primitivas.md`
 
