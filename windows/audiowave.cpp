@@ -441,13 +441,7 @@ void handleMouse(Player &player, const LayoutRects &ui,
                  const std::vector<LyricDisplayItem> &lyrics) {
   int mx = mousex(), my = mousey();
   bool lDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-
-  if (player.draggingVolume && !lDown)
-    player.draggingVolume = false;
-  if (player.draggingSeek && !lDown) {
-    audio::seek(player.dragSeekFraction);
-    player.draggingSeek = false;
-  }
+  bool startedSeekThisFrame = false;
 
   // Hover detection for interactive GlassyFlow lyrics
   player.hoveredLyric = -1;
@@ -493,8 +487,8 @@ void handleMouse(Player &player, const LayoutRects &ui,
     } else if (ui.scrubberHit.contains(x, y) && audio::duration() > 0.0f) {
       player.draggingSeek = true;
       player.dragSeekFraction =
-          std::max(0.0f, std::min(1.0f, float(x - 450) / 380.0f));
-      audio::seek(player.dragSeekFraction);
+          std::max(0.0f, std::min(0.999f, float(x - 450) / 380.0f));
+      startedSeekThisFrame = true;
     } else if (ui.btnMute.contains(x, y)) {
       toggleMute(player);
     } else if (ui.btnVolMinus.contains(x, y)) {
@@ -511,21 +505,33 @@ void handleMouse(Player &player, const LayoutRects &ui,
     }
   }
 
+  bool released = false;
   if (ismouseclick(WM_LBUTTONUP)) {
     clearmouseclick(WM_LBUTTONUP);
-    player.draggingVolume = false;
-    if (player.draggingSeek) {
-      audio::seek(player.dragSeekFraction);
-      player.draggingSeek = false;
-    }
+    released = true;
   }
 
-  if (player.draggingVolume)
-    audio::setVolume((int)round(float(mx - 1002) * 100.0f / 104.0f));
-  if (player.draggingSeek && audio::duration() > 0.0f) {
-    player.dragSeekFraction =
-        std::max(0.0f, std::min(1.0f, float(mx - 450) / 380.0f));
-    audio::seek(player.dragSeekFraction);
+  if (player.draggingVolume) {
+    if (released || !lDown)
+      player.draggingVolume = false;
+    else
+      audio::setVolume((int)round(float(mx - 1002) * 100.0f / 104.0f));
+  }
+
+  if (player.draggingSeek) {
+    if (audio::duration() <= 0.0f) {
+      player.draggingSeek = false;
+    } else if (released || !lDown) {
+      if (!startedSeekThisFrame) {
+        player.dragSeekFraction =
+            std::max(0.0f, std::min(0.999f, float(mx - 450) / 380.0f));
+      }
+      audio::seek(player.dragSeekFraction);
+      player.draggingSeek = false;
+    } else {
+      player.dragSeekFraction =
+          std::max(0.0f, std::min(0.999f, float(mx - 450) / 380.0f));
+    }
   }
 }
 
