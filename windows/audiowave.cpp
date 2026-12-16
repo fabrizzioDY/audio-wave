@@ -393,14 +393,7 @@ bool handleKeyboard(Player &player) {
 void handleMouse(Player &player, const LayoutRects &ui) {
   int mx = mousex();
   bool lDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-
-  if (player.draggingVolume && !lDown)
-    player.draggingVolume = false;
-  if (player.draggingSeek && !lDown) {
-    audio::seek(player.dragSeekFraction);
-    player.draggingSeek = false;
-    player.endHandled = false;
-  }
+  bool startedSeekThisFrame = false;
 
   if (ismouseclick(WM_LBUTTONDOWN)) {
     int x, y;
@@ -417,9 +410,8 @@ void handleMouse(Player &player, const LayoutRects &ui) {
     } else if (ui.scrubberHit.contains(x, y) && audio::duration() > 0.0f) {
       player.draggingSeek = true;
       player.dragSeekFraction =
-          std::max(0.0f, std::min(1.0f, float(x - 450) / 380.0f));
-      audio::seek(player.dragSeekFraction);
-      player.endHandled = false;
+          std::max(0.0f, std::min(0.999f, float(x - 450) / 380.0f));
+      startedSeekThisFrame = true;
     } else if (ui.btnMute.contains(x, y)) {
       toggleMute(player);
     } else if (ui.btnVolMinus.contains(x, y)) {
@@ -432,22 +424,34 @@ void handleMouse(Player &player, const LayoutRects &ui) {
     }
   }
 
+  bool released = false;
   if (ismouseclick(WM_LBUTTONUP)) {
     clearmouseclick(WM_LBUTTONUP);
-    player.draggingVolume = false;
-    if (player.draggingSeek) {
+    released = true;
+  }
+
+  if (player.draggingVolume) {
+    if (released || !lDown)
+      player.draggingVolume = false;
+    else
+      audio::setVolume((int)round(float(mx - 1028) * 100.0f / 104.0f));
+  }
+
+  if (player.draggingSeek) {
+    if (audio::duration() <= 0.0f) {
+      player.draggingSeek = false;
+    } else if (released || !lDown) {
+      if (!startedSeekThisFrame) {
+        player.dragSeekFraction =
+            std::max(0.0f, std::min(0.999f, float(mx - 450) / 380.0f));
+      }
       audio::seek(player.dragSeekFraction);
       player.draggingSeek = false;
       player.endHandled = false;
+    } else {
+      player.dragSeekFraction =
+          std::max(0.0f, std::min(0.999f, float(mx - 450) / 380.0f));
     }
-  }
-
-  if (player.draggingVolume)
-    audio::setVolume((int)round(float(mx - 1028) * 100.0f / 104.0f));
-  if (player.draggingSeek && audio::duration() > 0.0f) {
-    player.dragSeekFraction =
-        std::max(0.0f, std::min(1.0f, float(mx - 450) / 380.0f));
-    audio::seek(player.dragSeekFraction);
   }
 }
 
