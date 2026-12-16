@@ -14,7 +14,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -22,17 +24,17 @@ namespace {
 const int width = GlassySurface::width;
 const int height = GlassySurface::height;
 
+enum RepeatMode { REPEAT_NONE = 0, REPEAT_ALL = 1, REPEAT_ONE = 2 };
+
 HWND bgiWindow = nullptr;
 HICON appIconBig = nullptr;
 HICON appIconSmall = nullptr;
 WNDPROC originalWndProc = nullptr;
 CRITICAL_SECTION dropLock;
 bool dropLockReady = false;
-std::wstring pendingDrop;
+std::vector<std::wstring> pendingDrops;
 std::atomic<int> pendingWheel(0);
 std::atomic<bool> windowClosing(false);
-
-bool isAudioFile(const std::wstring &path);
 
 BOOL CALLBACK findBgiWindowProc(HWND hwnd, LPARAM lParam) {
   DWORD pid = 0;
@@ -54,15 +56,18 @@ LRESULT CALLBACK audioWaveWndProc(HWND hwnd, UINT msg, WPARAM wParam,
   case WM_DROPFILES: {
     HDROP drop = reinterpret_cast<HDROP>(wParam);
     UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+    std::vector<std::wstring> paths;
     wchar_t dropped[4096] = {};
     for (UINT i = 0; i < count; ++i) {
-      if (!DragQueryFileW(drop, i, dropped, sizeof(dropped) / sizeof(dropped[0])) ||
-          !isAudioFile(dropped))
-        continue;
+      if (DragQueryFileW(drop, i, dropped,
+                         sizeof(dropped) / sizeof(dropped[0])) > 0) {
+        paths.emplace_back(dropped);
+      }
+    }
+    if (!paths.empty()) {
       EnterCriticalSection(&dropLock);
-      pendingDrop = dropped;
+      pendingDrops.swap(paths);
       LeaveCriticalSection(&dropLock);
-      break;
     }
     DragFinish(drop);
     return 0;
@@ -138,14 +143,15 @@ void detachWindowHooks() {
   }
 }
 
-std::wstring takeDroppedFile() {
+std::vector<std::wstring> takeDroppedFiles() {
   if (!dropLockReady)
     return {};
-  std::wstring path;
   EnterCriticalSection(&dropLock);
-  path.swap(pendingDrop);
+  std::vector<std::wstring> paths;
+  if (!pendingDrops.empty())
+    paths.swap(pendingDrops);
   LeaveCriticalSection(&dropLock);
-  return path;
+  return paths;
 }
 
 struct LayoutRects {
@@ -160,8 +166,13 @@ struct LayoutRects {
   Rect studioWave = {498, 412, 730, 166};
 
   Rect playerBar = {28, 612, 1224, 92};
+  // Exact requested transport order:
+  // 1. Aleatorio | 2. Retroceder | 3. Pausa/Play | 4. Pasar | 5. Repetir
+  Rect btnShuffle = {526, 622, 40, 40};
+  Rect btnPrev = {572, 622, 40, 40};
   Rect btnPlay = {618, 620, 44, 44};
-  Rect btnRepeat = {668, 622, 40, 40};
+  Rect btnNext = {668, 622, 40, 40};
+  Rect btnRepeat = {714, 622, 40, 40};
 
   Rect scrubberHit = {446, 670, 388, 28};
   Rect btnMute = {944, 638, 40, 40};
@@ -177,7 +188,10 @@ struct Player {
   std::wstring artist = L"Arrastra MP3, WAV o FLAC a la ventana o pulsa O";
   std::wstring formatBadge = L"LISTO";
 
-  bool repeatTrack = false;
+  std::vector<std::wstring> playlist;
+  size_t playlistIndex = 0;
+  bool shuffle = false;
+  RepeatMode repeat = REPEAT_NONE;
   bool endHandled = false;
 
   ThemeColors currentTheme = defaultTheme();
@@ -270,11 +284,55 @@ std::wstring formatWithCommas(size_t value) {
   return out;
 }
 
-void openTrack(Player &player, const std::wstring &path) {
-  if (!audio::open(path)) {
-    player.artist = L"No se pudo reproducir el archivo seleccionado";
-    return;
+void scanFolderPlaylist(Player &player, const std::wstring &selectedPath) {
+  player.playlist.clear();
+  player.playlistIndex = 0;
+  wchar_t fullBuf[4096] = {};
+  std::wstring normPath = selectedPath;
+  DWORD fullLen = GetFullPathNameW(
+      selectedPath.c_str(), sizeof(fullBuf) / sizeof(fullBuf[0]), fullBuf,
+      nullptr);
+  if (fullLen > 0 && fullLen < sizeof(fullBuf) / sizeof(fullBuf[0]))
+    normPath.assign(fullBuf, fullLen);
+
+  size_t sep = normPath.find_last_of(L"\\/");
+  std::wstring folder =
+      (sep == std::wstring::npos) ? L"" : normPath.substr(0, sep + 1);
+  std::wstring pattern = folder + L"*.*";
+  WIN32_FIND_DATAW fd = {};
+  HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+  if (hFind != INVALID_HANDLE_VALUE) {
+    do {
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        continue;
+      std::wstring full = folder + fd.cFileName;
+      if (isAudioFile(full))
+        player.playlist.push_back(full);
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
   }
+  std::sort(player.playlist.begin(), player.playlist.end(),
+            [](const std::wstring &a, const std::wstring &b) {
+              return toLowerWide(a) < toLowerWide(b);
+            });
+  std::wstring targetLow = toLowerWide(normPath);
+  bool found = false;
+  for (size_t i = 0; i < player.playlist.size(); ++i) {
+    if (toLowerWide(player.playlist[i]) == targetLow) {
+      player.playlistIndex = i;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    player.playlist.insert(player.playlist.begin(), normPath);
+    player.playlistIndex = 0;
+  }
+}
+
+bool loadTrackInternal(Player &player, const std::wstring &path) {
+  if (!audio::open(path))
+    return false;
   size_t sep = path.find_last_of(L"\\/");
   std::wstring fileName =
       (sep == std::wstring::npos) ? path : path.substr(sep + 1);
@@ -297,6 +355,87 @@ void openTrack(Player &player, const std::wstring &path) {
 
   player.targetTheme = player.cover.hasPalette ? themeFromCover(player.cover)
                                                : defaultTheme();
+  return true;
+}
+
+void openTrack(Player &player, const std::wstring &path) {
+  if (!loadTrackInternal(player, path)) {
+    player.artist = L"No se pudo reproducir el archivo seleccionado";
+    return;
+  }
+  scanFolderPlaylist(player, path);
+}
+
+void openDroppedList(Player &player, const std::vector<std::wstring> &paths) {
+  std::vector<std::wstring> valid;
+  for (const auto &p : paths)
+    if (isAudioFile(p))
+      valid.push_back(p);
+  if (valid.empty())
+    return;
+  if (valid.size() == 1) {
+    openTrack(player, valid[0]);
+    return;
+  }
+  if (loadTrackInternal(player, valid[0])) {
+    player.playlist = std::move(valid);
+    player.playlistIndex = 0;
+  }
+}
+
+size_t pickRandomIndex(size_t total, size_t current) {
+  if (total <= 1)
+    return 0;
+  size_t next = (size_t)(std::rand() % (int)(total - 1));
+  return next >= current ? next + 1 : next;
+}
+
+void playNextTrack(Player &player, bool userTriggered) {
+  if (!audio::hasTrack())
+    return;
+  if (player.playlist.size() <= 1) {
+    if (userTriggered || player.repeat != REPEAT_NONE) {
+      audio::restart();
+      resetContourCanvas(player);
+      player.endHandled = false;
+    }
+    return;
+  }
+  size_t nextIdx = player.playlistIndex;
+  if (player.shuffle) {
+    nextIdx = pickRandomIndex(player.playlist.size(), player.playlistIndex);
+  } else if (player.playlistIndex + 1 < player.playlist.size()) {
+    nextIdx = player.playlistIndex + 1;
+  } else if (userTriggered || player.repeat == REPEAT_ALL) {
+    nextIdx = 0;
+  } else {
+    return;
+  }
+  player.playlistIndex = nextIdx;
+  loadTrackInternal(player, player.playlist[nextIdx]);
+}
+
+void playPrevTrack(Player &player) {
+  if (!audio::hasTrack())
+    return;
+  if (audio::position() > 3.0f || player.playlist.size() <= 1) {
+    audio::restart();
+    resetContourCanvas(player);
+    player.endHandled = false;
+    return;
+  }
+  size_t prevIdx = player.shuffle
+                       ? pickRandomIndex(player.playlist.size(),
+                                         player.playlistIndex)
+                       : (player.playlistIndex == 0
+                              ? player.playlist.size() - 1
+                              : player.playlistIndex - 1);
+  player.playlistIndex = prevIdx;
+  loadTrackInternal(player, player.playlist[prevIdx]);
+}
+
+void cycleRepeatMode(Player &player) {
+  player.repeat = static_cast<RepeatMode>((int(player.repeat) + 1) % 3);
 }
 
 void chooseTrack(Player &player) {
@@ -337,7 +476,18 @@ std::wstring buildStatusLine(const Player &player) {
   } else {
     s += L" · Sin portada (coloca cover.jpg junto al audio)";
   }
-  if (player.repeatTrack)
+  if (player.playlist.size() > 1) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%u/%u",
+                  (unsigned)(player.playlistIndex + 1),
+                  (unsigned)player.playlist.size());
+    s += L" · Pista " + asciiToWide(buf);
+  }
+  if (player.shuffle)
+    s += L" · Aleatorio";
+  if (player.repeat == REPEAT_ALL)
+    s += L" · Repetir todas";
+  else if (player.repeat == REPEAT_ONE)
     s += L" · Repetir canción";
   return s;
 }
@@ -355,6 +505,10 @@ bool handleKeyboard(Player &player) {
         audio::seekSeconds(audio::position() - 5.0f);
       else if (arrow == KEY_RIGHT)
         audio::seekSeconds(audio::position() + 5.0f);
+      else if (arrow == KEY_PGUP)
+        playPrevTrack(player);
+      else if (arrow == KEY_PGDN)
+        playNextTrack(player, true);
       continue;
     }
     switch (key) {
@@ -364,9 +518,21 @@ bool handleKeyboard(Player &player) {
     case 'O':
       chooseTrack(player);
       break;
+    case 's':
+    case 'S':
+      player.shuffle = !player.shuffle;
+      break;
+    case 'p':
+    case 'P':
+      playPrevTrack(player);
+      break;
+    case 'n':
+    case 'N':
+      playNextTrack(player, true);
+      break;
     case 'r':
     case 'R':
-      player.repeatTrack = !player.repeatTrack;
+      cycleRepeatMode(player);
       break;
     case 'm':
     case 'M':
@@ -400,13 +566,19 @@ void handleMouse(Player &player, const LayoutRects &ui) {
     getmouseclick(WM_LBUTTONDOWN, x, y);
     if (ui.btnOpen.contains(x, y) || ui.topPill.contains(x, y)) {
       chooseTrack(player);
+    } else if (ui.btnShuffle.contains(x, y)) {
+      player.shuffle = !player.shuffle;
+    } else if (ui.btnPrev.contains(x, y)) {
+      playPrevTrack(player);
     } else if (ui.btnPlay.contains(x, y)) {
       if (audio::hasTrack())
         audio::togglePlayback();
       else
         chooseTrack(player);
+    } else if (ui.btnNext.contains(x, y)) {
+      playNextTrack(player, true);
     } else if (ui.btnRepeat.contains(x, y)) {
-      player.repeatTrack = !player.repeatTrack;
+      cycleRepeatMode(player);
     } else if (ui.scrubberHit.contains(x, y) && audio::duration() > 0.0f) {
       player.draggingSeek = true;
       player.dragSeekFraction =
@@ -713,6 +885,44 @@ void drawTransportIcons(GlassySurface &surf, const Player &player,
       surf.drawSoftCircle(cx, cy, rad, accP[0], accP[1], accP[2], 36);
   };
 
+  // 1. Aleatorio (Shuffle)
+  drawCircleHover(ui.btnShuffle, player.shuffle);
+  {
+    int cx = ui.btnShuffle.x + ui.btnShuffle.w / 2;
+    int cy = ui.btnShuffle.y + ui.btnShuffle.h / 2;
+    int col = player.shuffle
+                  ? acc
+                  : (ui.btnShuffle.contains(mx, my) ? white : muted);
+    setCanvasAlpha(235);
+    // Upper-left to lower-right crossing arrow
+    drawThickLine({cx - 9, cy - 4}, {cx - 3, cy - 4}, col);
+    drawThickLine({cx - 3, cy - 4}, {cx + 3, cy + 4}, col);
+    drawThickLine({cx + 3, cy + 4}, {cx + 7, cy + 4}, col);
+    scanLine({{cx + 5, cy + 1}, {cx + 10, cy + 4}, {cx + 5, cy + 8}}, col);
+    // Lower-left to upper-right crossing arrow
+    drawThickLine({cx - 9, cy + 4}, {cx - 3, cy + 4}, col);
+    drawThickLine({cx - 3, cy + 4}, {cx + 3, cy - 4}, col);
+    drawThickLine({cx + 3, cy - 4}, {cx + 7, cy - 4}, col);
+    scanLine({{cx + 5, cy - 8}, {cx + 10, cy - 4}, {cx + 5, cy - 1}}, col);
+    if (player.shuffle)
+      surf.drawSoftCircle(float(cx), float(cy + 12), 2.1f, accP[0], accP[1],
+                          accP[2], 245);
+  }
+
+  // 2. Retroceder canción (|<)
+  drawCircleHover(ui.btnPrev, false);
+  {
+    int cx = ui.btnPrev.x + ui.btnPrev.w / 2;
+    int cy = ui.btnPrev.y + ui.btnPrev.h / 2;
+    int col = ui.btnPrev.contains(mx, my) ? white : muted;
+    setCanvasAlpha(235);
+    scanLine({{cx - 7, cy - 6}, {cx - 5, cy - 6}, {cx - 5, cy + 7},
+              {cx - 7, cy + 7}},
+             col);
+    scanLine({{cx - 4, cy}, {cx + 7, cy - 6}, {cx + 7, cy + 7}}, col);
+  }
+
+  // 3. Reproducir / Pausa (Play / Pause)
   {
     bool hov = ui.btnPlay.contains(mx, my);
     float sc = (hov && lDown) ? 0.96f : (hov ? 1.04f : 1.0f);
@@ -738,12 +948,27 @@ void drawTransportIcons(GlassySurface &surf, const Player &player,
     }
   }
 
-  drawCircleHover(ui.btnRepeat, player.repeatTrack);
+  // 4. Pasar canción (>|)
+  drawCircleHover(ui.btnNext, false);
+  {
+    int cx = ui.btnNext.x + ui.btnNext.w / 2;
+    int cy = ui.btnNext.y + ui.btnNext.h / 2;
+    int col = ui.btnNext.contains(mx, my) ? white : muted;
+    setCanvasAlpha(235);
+    scanLine({{cx - 7, cy - 6}, {cx - 7, cy + 7}, {cx + 4, cy}}, col);
+    scanLine({{cx + 5, cy - 6}, {cx + 7, cy - 6}, {cx + 7, cy + 7},
+              {cx + 5, cy + 7}},
+             col);
+  }
+
+  // 5. Repetir (No repetir / Repetir todas / Repetir canción [1])
+  bool repActive = (player.repeat != REPEAT_NONE);
+  drawCircleHover(ui.btnRepeat, repActive);
   {
     int cx = ui.btnRepeat.x + ui.btnRepeat.w / 2;
     int cy = ui.btnRepeat.y + ui.btnRepeat.h / 2;
-    int col = player.repeatTrack ? acc
-                                 : (ui.btnRepeat.contains(mx, my) ? white : muted);
+    int col = repActive ? acc
+                        : (ui.btnRepeat.contains(mx, my) ? white : muted);
     setCanvasAlpha(235);
     // Top right-pointing loop segment
     drawThickLine({cx - 7, cy - 1}, {cx - 7, cy - 5}, col);
@@ -753,7 +978,7 @@ void drawTransportIcons(GlassySurface &surf, const Player &player,
     drawThickLine({cx + 7, cy + 1}, {cx + 7, cy + 5}, col);
     drawThickLine({cx + 7, cy + 5}, {cx - 5, cy + 5}, col);
     scanLine({{cx - 4, cy + 1}, {cx - 9, cy + 5}, {cx - 4, cy + 9}}, col);
-    if (player.repeatTrack)
+    if (repActive)
       surf.drawSoftCircle(float(cx), float(cy + 12), 2.1f, accP[0], accP[1],
                           accP[2], 245);
   }
@@ -791,12 +1016,17 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
   int mx = mousex(), my = mousey();
   bool lDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
 
+  // Handle natural track end according to Repeat / Shuffle mode
   if (audio::finished() && !player.draggingSeek) {
     if (!player.endHandled) {
       player.endHandled = true;
-      if (player.repeatTrack) {
+      if (player.repeat == REPEAT_ONE) {
         audio::restart();
         resetContourCanvas(player);
+        player.endHandled = false;
+      } else if (player.repeat == REPEAT_ALL || player.shuffle ||
+                 player.playlistIndex + 1 < player.playlist.size()) {
+        playNextTrack(player, false);
       }
     }
   } else if (audio::playing()) {
@@ -1068,7 +1298,8 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    if (player.repeatTrack) {
+    // Repeat-One "1" badge inside repeat loop
+    if (player.repeat == REPEAT_ONE) {
       surf.drawText(hdc, surf.fonts.badgeSmall, L"1",
                     {ui.btnRepeat.x + 13, ui.btnRepeat.y + 13, 14, 14}, accRef,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1100,6 +1331,7 @@ void renderFrame(GlassySurface &surf, Player &player, const LayoutRects &ui,
 }
 
 int main() {
+  std::srand((unsigned)std::time(nullptr));
   if (!audio::initialize()) {
     MessageBoxA(nullptr, "No se pudo iniciar el dispositivo de audio.",
                 "AudioWave", MB_ICONERROR);
@@ -1151,15 +1383,14 @@ int main() {
   Player player;
   int count = 0;
   wchar_t **args = CommandLineToArgvW(GetCommandLineW(), &count);
-  if (args) {
-    for (int i = 1; i < count; ++i) {
-      if (isAudioFile(args[i])) {
-        openTrack(player, args[i]);
-        break;
-      }
-    }
-    LocalFree(args);
+  if (args && count > 1) {
+    std::vector<std::wstring> initial;
+    for (int i = 1; i < count; ++i)
+      initial.emplace_back(args[i]);
+    openDroppedList(player, initial);
   }
+  if (args)
+    LocalFree(args);
 
   using Clock = std::chrono::high_resolution_clock;
   auto lastTick = Clock::now();
@@ -1171,9 +1402,9 @@ int main() {
     lastTick = frameStart;
     dt = std::max(0.001f, std::min(dt, 0.05f));
 
-    auto dropped = takeDroppedFile();
+    auto dropped = takeDroppedFiles();
     if (!dropped.empty())
-      openTrack(player, dropped);
+      openDroppedList(player, dropped);
     int wheel = pendingWheel.exchange(0, std::memory_order_relaxed);
     if (wheel != 0)
       audio::setVolume(audio::volume() + wheel);
